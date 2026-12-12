@@ -2,6 +2,16 @@ import { config } from './config.js';
 import { app } from './app.js';
 import { db } from './core/db.js';
 import { startJobs } from './jobs.js';
+import { checkNewPassword } from './core/auth.js';
+import { nowIso } from './core/util.js';
+
+// A new production database has no one who can sign in: create the platform owner from OWNER_EMAIL and OWNER_PASSWORD.
+const { OWNER_EMAIL, OWNER_PASSWORD } = process.env;
+if (OWNER_EMAIL && OWNER_PASSWORD && !db.val('SELECT COUNT(*) FROM users')) {
+  const now = nowIso();
+  db.insert('users', { name: 'Platform Owner', email: OWNER_EMAIL.trim().toLowerCase(), password_hash: checkNewPassword(OWNER_PASSWORD), portal: 'platform', status: 'active', vendor_id: null, created_at: now, updated_at: now });
+  console.log(`Created the platform owner ${OWNER_EMAIL}`);
+}
 
 const server = app.listen(config.port, (err) => {
   if (err) { console.error(`Could not start on port ${config.port}: ${err.message}`); process.exit(1); }

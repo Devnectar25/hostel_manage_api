@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: hostel-manage-api
+    runtime: node
+    region: singapore
+    plan: starter # a persistent disk needs a paid instance
+    buildCommand: cd backend && npm install --omit=dev
+    startCommand: cd backend && npm start
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+      - key: APP_TZ
+        value: Asia/Kolkata
+      - key: PUBLIC_URL
+        value: https://hostel-manage-sooty.vercel.app
+      - key: APP_SECRET
+        generateValue: true
+      - key: OWNER_EMAIL
+        sync: false
+      - key: OWNER_PASSWORD
+        sync: false
