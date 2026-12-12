@@ -182,7 +182,7 @@ resource('users', {
   staffWhere: (ctx) => (ctx.owner ? ["t.portal='staff'"] : ["t.portal='staff' AND json_ids(t.facility_ids) && json_ids(?)", JSON.stringify(ctx.facilityIds)]),
   optionsWhere: "t.status='active'", duplicate: 'This email already has an account',
   fields: {
-    name: f.text('Full name', { required: true, list: true }), email: f.email('Login email', { required: true, list: true }), phone: f.phone('Mobile', { required: true, list: true }),
+    name: f.text('Full name', { required: true, list: true }), email: f.email('Login email', { required: true, list: true }), phone: f.phone('Mobile', { required: true, list: true }), photo: f.file('Profile photo', { accept: 'image/*' }),
     role_id: f.ref('Role', 'roles', { required: true, list: true, filter: true }), facility_ids: f.refs('Facilities', 'facilities', { list: true, help: 'Vendor Admins always see every facility' }),
     block_ids: f.refs('Limit to blocks (optional)', 'blocks'), floor_ids: f.refs('Limit to floors (optional)', 'floors'), status: ACTIVE,
     password: f.password('Password', { virtual: true, secret: true, help: 'Required for new users. Leave blank to keep the current password.' }),

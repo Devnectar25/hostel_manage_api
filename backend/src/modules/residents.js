@@ -11,6 +11,7 @@ import { OFFLINE, balanceOf, createInvoice, creditNote, headByCode, post, record
 import { addLiveNotices, triggerSurvey } from './community.js';
 import { exitElectricity } from './charges.js';
 import { ROOM_TYPES } from './setup.js';
+import { deleteProfile as deleteFaceProfile, log as logFace } from '../face/store.js';
 
 const GENDERS = ['male', 'female', 'other'];
 const roomSql = "SELECT ro.number||'-'||b.code FROM beds b JOIN rooms ro ON ro.id=b.room_id WHERE b.id=t.bed_id";
@@ -373,6 +374,10 @@ export const requestRulesOtp = (ctx, stayId) => { const a = db.get("SELECT * FRO
 
 /** Removes personal data of people who left or asked long ago (NFR-03). Financial records are kept. */
 export function runRetention(ctx, facilityId, deleteFile) {
+  // Face templates are only for checking in: they are deleted as soon as the resident has left.
+  for (const x of db.all("SELECT p.resident_id FROM face_profiles p JOIN residents r ON r.id=p.resident_id WHERE r.facility_id=? AND r.status='exited'", facilityId)) {
+    if (deleteFaceProfile(x.resident_id)) logFace(ctx, { facility_id: facilityId, resident_id: x.resident_id, action: 'delete', status: 'deleted', reason: 'Resident left the hostel' });
+  }
   const days = getSettings(ctx.vendorId, facilityId, 'general').retention_days;
   for (const r of db.all(`SELECT * FROM residents WHERE facility_id=? AND status='exited' AND COALESCE(anonymised,0)=0 AND (SELECT MAX(end_date) FROM allotments WHERE resident_id=residents.id)<?`, facilityId, addDays(today(), -days))) {
     if (balanceOf(r.id) !== 0) continue;

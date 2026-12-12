@@ -16,6 +16,18 @@ const worker = new Worker(new URL('./db-worker.js', import.meta.url), {
 });
 worker.unref(); port1.unref();
 
+let closed = false;
+/**
+ * Closes the database on the way out. The embedded database (PGlite) must be closed cleanly, or a stop in the
+ * middle of a write can leave its folder unreadable. Runs on every exit: Ctrl+C, a --watch restart, a script ending.
+ */
+export function closeDb() {
+  if (closed) return; closed = true;
+  Atomics.store(signal, 0, 0); port1.postMessage({ close: true });
+  Atomics.wait(signal, 0, 0, 15_000);
+}
+process.on('exit', closeDb);
+
 function call(sql, params, tx) {
   Atomics.store(signal, 0, 0);
   port1.postMessage({ sql, params, tx });

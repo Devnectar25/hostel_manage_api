@@ -15,7 +15,7 @@ const MONTH = { pattern: '^20\\d{2}-(0[1-9]|1[0-2])$', patternHint: 'must look l
 /* ---------- fines (FR-FIN) ---------- */
 export const DEFAULT_FINES = [['late_return', 'Late return', 20000], ['amenity_no_show', 'Amenity no-show', 10000], ['disciplinary', 'Disciplinary fine', 50000], ['damage', 'Damage to property', 50000], ['curfew', 'Curfew breach', 25000], ['other', 'Other', 10000]];
 resource('fine_types', {
-  title: 'Fine type', plural: 'Fine master', module: 'fines', label: "t.name||' (₹'||(t.amount/100)||')'", sort: 't.name', optionsWhere: "t.status='active'", unique: ['facility_id, code'], duplicate: 'This code already exists in the facility',
+  title: 'Fine type', plural: 'Fine master', module: 'fines', label: "t.name||' (₹'||trim_scale(round(t.amount/100.0, 2))||')'", sort: 't.name', optionsWhere: "t.status='active'", unique: ['facility_id, code'], duplicate: 'This code already exists in the facility',
   fields: { name: f.text('Name', { required: true, list: true }), code: f.text('Code', { required: true, create: true, max: 30, pattern: '^[a-z0-9_]+$', patternHint: 'can use small letters, numbers and _', list: true }), amount: f.money('Standard amount', { required: true, min: 100, list: true }), status: f.select('Status', ['active', 'inactive'], { default: 'active', list: true }) },
 });
 resource('fines', {
@@ -73,9 +73,9 @@ export function raiseFine(ctx, { residentId, category, amount, reason, caseId = 
 
 /* ---------- laundry (FR-LDR) ---------- */
 const wide = { view: true, where: () => ['TRUE'] };
-resource('laundry_rates', { title: 'Laundry rate', plural: 'Laundry rates', module: 'laundry', label: "t.item||' (₹'||(t.rate/100)||'/'||t.unit||')'", sort: 't.item', unique: ['facility_id, item'], duplicate: 'This item already has a rate', portal: { resident: wide }, fields: { item: f.text('Item', { required: true, list: true }), unit: f.select('Charged per', ['piece', 'kg'], { required: true, default: 'piece', list: true }), rate: f.money('Rate', { required: true, min: 1, list: true }) } });
+resource('laundry_rates', { title: 'Laundry rate', plural: 'Laundry rates', module: 'laundry', label: "t.item||' (₹'||trim_scale(round(t.rate/100.0, 2))||'/'||t.unit||')'", sort: 't.item', unique: ['facility_id, item'], duplicate: 'This item already has a rate', portal: { resident: wide }, fields: { item: f.text('Item', { required: true, list: true }), unit: f.select('Charged per', ['piece', 'kg'], { required: true, default: 'piece', list: true }), rate: f.money('Rate', { required: true, min: 1, list: true }) } });
 resource('laundry_plans', {
-  title: 'Laundry plan', plural: 'Laundry plans', module: 'laundry', label: "t.name||' (₹'||(t.price/100)||'/month)'", sort: 't.name', portal: { resident: wide },
+  title: 'Laundry plan', plural: 'Laundry plans', module: 'laundry', label: "t.name||' (₹'||trim_scale(round(t.price/100.0, 2))||'/month)'", sort: 't.name', portal: { resident: wide },
   fields: { name: f.text('Plan name', { required: true, list: true }), price: f.money('Monthly price', { required: true, min: 100, list: true }), unit: f.select('Limit counted in', ['piece', 'kg'], { required: true, default: 'piece', list: true }), limit_qty: f.number('Included per month', { required: true, min: 1, list: true }), extra_rate: f.money('Charge per extra piece or kg', { required: true, list: true }) },
 });
 resource('laundry_subscriptions', {

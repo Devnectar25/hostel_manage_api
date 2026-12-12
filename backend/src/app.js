@@ -25,6 +25,8 @@ import { acceptNotice, answerSurvey, headcount, menuFor, myNotices, mySurveys, n
 import * as reports from './modules/reports.js';
 import { waitUntil } from '@vercel/functions';
 import { tick, tickSoon } from './jobs.js';
+import { router as faceRoutes, useVerification } from './face/routes.js';
+import { profileOf as faceProfileOf } from './face/store.js';
 
 syncSchema(SYSTEM_SQL + EXTRA_SQL);
 // A new database has no one who can sign in: create the platform owner from OWNER_EMAIL and OWNER_PASSWORD.
@@ -74,7 +76,8 @@ api.get('/receipts/:id/:sign', async (req, res) => {
 // Browsers cannot add this header across sites, which blocks cross-site request forgery.
 api.use((req, res, next) => (req.method === 'GET' || req.get('x-requested-with') === 'hostel-web' ? next() : next(forbidden('Request blocked'))));
 const json = express.json({ limit: '1mb' });
-api.use((req, res, next) => (req.path === '/files' || req.path.endsWith('/import') ? next() : json(req, res, next)));
+// Face routes take several photos per request and parse their own, larger bodies.
+api.use((req, res, next) => (req.path === '/files' || req.path.endsWith('/import') || req.path.startsWith('/face/') ? next() : json(req, res, next)));
 api.use((req, res, next) => { req.body ??= {}; next(); });
 
 /* ---------- sign-in (public) ---------- */
@@ -132,6 +135,7 @@ api.use((req, res, next) => {
   return next(until && until < today() ? forbidden(`Your subscription ended on ${fmtDate(until)}. Renew it to make changes.`) : undefined);
 });
 const staffOnly = (req, res, next) => next(req.ctx.portal === 'staff' ? undefined : forbidden());
+api.use('/face', faceRoutes);
 const clientOnly = (req, res, next) => next(isClient(req.ctx) ? undefined : forbidden());
 const resource = (req) => engine.getResource(req.params.resource);
 
@@ -139,12 +143,19 @@ const who = (id) => { const r = residentInfo(id); return { id: r.id, name: r.nam
 api.get('/me', (req, res) => {
   const { ctx } = req; const { user } = ctx; const vendor = ctx.vendorId && db.get('SELECT id, name, logo, brand_color, subscription_until FROM vendors WHERE id=?', ctx.vendorId); if (vendor && ctx.portal !== 'staff') delete vendor.subscription_until;
   res.json({
-    user: { id: user.id, name: user.name, email: user.email, phone: user.phone, two_factor: Boolean(user.totp_on) }, portal: ctx.portal, role: ctx.roleName, home: ctx.home ?? null, owner: Boolean(ctx.owner), level: ctx.level, support: Boolean(ctx.support), permissions: ctx.perms, vendor,
+    user: { id: user.id, name: user.name, email: user.email, phone: user.phone, photo: user.photo ?? null, two_factor: Boolean(user.totp_on) }, portal: ctx.portal, role: ctx.roleName, home: ctx.home ?? null, owner: Boolean(ctx.owner), level: ctx.level, support: Boolean(ctx.support), permissions: ctx.perms, vendor,
     facilities: db.all(`SELECT id, name, type, status, logo FROM facilities WHERE id ${IN} ORDER BY name`, JSON.stringify(ctx.facilityIds)), residents: isClient(ctx) ? ctx.residentIds.map(who) : [], consent: isClient(ctx) ? Boolean(user.consent_at) : true, test_mode: !config.production,
   });
 });
 api.get('/meta', (req, res) => res.json({ resources: engine.describe(req.ctx), modules: MODULES, actions: ACTIONS }));
 api.post('/me/consent', clientOnly, (req, res) => { tx(() => { db.update('users', req.ctx.user.id, { consent_at: nowIso() }); audit(req.ctx, 'privacy consent', 'users', req.ctx.user.id); }); res.json({ ok: true }); });
+// Staff set or clear their own profile photo; the file must already be uploaded and be an image.
+api.put('/me/photo', (req, res) => {
+  const id = req.body.photo ?? null;
+  if (id !== null) { const { meta } = readFile(req.ctx, id); if (!String(meta.mime).startsWith('image/')) throw fieldError('photo', 'Choose an image file'); }
+  tx(() => { db.update('users', req.ctx.user.id, { photo: id }); audit(req.ctx, id ? 'profile photo set' : 'profile photo removed', 'users', req.ctx.user.id); });
+  res.json({ ok: true, photo: id });
+});
 api.post('/me/password', (req, res) => {
   const u = req.ctx.user; if (!u.password_hash) throw bad('This account signs in with a mobile code');
   if (!auth.passwordLogin(u.email, req.body.current)) throw forbidden(); db.update('users', u.id, { password_hash: auth.checkNewPassword(req.body.password) }); auth.endUserSessions(u.id); setCookie(res, auth.createSession(u)); audit(req.ctx, 'password change', 'users', u.id); res.json({ ok: true });
@@ -273,6 +284,8 @@ api.post('/attendance/check-in', clientOnly, (req, res) => {
   if (req.ctx.portal !== 'resident') throw forbidden(); const r = residentInfo(req.ctx.user.resident_id); const s = getSettings(req.ctx.vendorId, r.facility_id, 'attendance'); if (!s.modes.includes('app')) throw bad('App check-in is turned off for your hostel');
   if (!['active', 'notice'].includes(r.status)) throw bad('Only checked-in residents can do this'); const call = db.get("SELECT * FROM roll_calls WHERE facility_id=? AND status='open' ORDER BY id DESC LIMIT 1", r.facility_id); if (!call) throw bad('No roll call is open right now'); const lat = Number(req.body.lat); const lng = Number(req.body.lng); if (req.body.lat == null || !Number.isFinite(lat) || !Number.isFinite(lng)) throw bad('Allow location access to check in');
   const fa = db.get('SELECT latitude, longitude FROM facilities WHERE id=?', r.facility_id); if (fa.latitude == null || fa.longitude == null) throw bad('Your hostel has not set its location yet. Ask the warden to mark you present.'); const m = distance({ lat, lng }, { lat: fa.latitude, lng: fa.longitude }); if (m > s.geofence_m) throw bad(`You are ${m} m away. Check in from inside the hostel (within ${s.geofence_m} m).`);
+  // With face check on, the server must have verified the resident's face moments ago; that replaces the selfie.
+  if (s.face_check) { const status = tx(() => { useVerification(req.ctx, r.id, req.body.verification_id, call.id); return mark(req.ctx, call, r.id, 'present', 'face', { distance: m }); }); return res.json({ message: `Face verified. You are marked ${status}`, status }); }
   if (s.selfie && !db.get('SELECT 1 x FROM files WHERE id=? AND uploaded_by=?', String(req.body.selfie ?? ''), req.ctx.user.id)) throw bad('Take a selfie to check in'); const status = tx(() => mark(req.ctx, call, r.id, 'present', 'app', { selfie: req.body.selfie ?? null, distance: m })); res.json({ message: `You are marked ${status}`, status });
 });
 function monthGrid(req) {
@@ -311,7 +324,7 @@ api.post('/gate/sync', staffOnly, (req, res) => {
 const own = (req) => { const id = Number(req.query.resident_id ?? req.body?.resident_id) || req.ctx.residentIds[0]; if (!req.ctx.residentIds.includes(id)) throw forbidden(); return residentInfo(id); };
 api.get('/my/home', clientOnly, (req, res) => {
   const r = own(req); const stay = db.get("SELECT id, start_date, expected_exit, agreement_at, notice_date FROM allotments WHERE resident_id=? AND status='active'", r.id); const next = db.get("SELECT date, due_date, number FROM invoices WHERE resident_id=? AND status IN ('unpaid','partial') ORDER BY due_date LIMIT 1", r.id); const call = db.get("SELECT c.id, c.name, a.status FROM roll_calls c LEFT JOIN attendance a ON a.roll_call_id=c.id AND a.resident_id=? WHERE c.facility_id=? AND c.status='open' ORDER BY c.id DESC LIMIT 1", r.id, r.facility_id); const s = getSettings(req.ctx.vendorId, r.facility_id, 'attendance');
-  res.json({ resident: r, facility: db.get('SELECT id, name, contact_phone, address, city FROM facilities WHERE id=?', r.facility_id), balance: balanceOf(r.id), advance: advanceOf(r.id), next_due: next ?? null, stay: stay ?? null, roll_call: call ?? null, checkin: { app: s.modes.includes('app'), selfie: s.selfie }, qr: req.ctx.portal === 'resident' ? residentQr(r.id) : null, rules: getSettings(req.ctx.vendorId, r.facility_id, 'general').rules_text, surveys: req.ctx.portal === 'resident' ? mySurveys(req.ctx).length : 0, menu: menuFor(req.ctx.vendorId, r.facility_id, today()),
+  res.json({ resident: r, facility: db.get('SELECT id, name, contact_phone, address, city FROM facilities WHERE id=?', r.facility_id), balance: balanceOf(r.id), advance: advanceOf(r.id), next_due: next ?? null, stay: stay ?? null, roll_call: call ?? null, checkin: { app: s.modes.includes('app'), selfie: s.selfie, face: Boolean(s.face_check), face_registered: Boolean(faceProfileOf(r.id)) }, qr: req.ctx.portal === 'resident' ? residentQr(r.id) : null, rules: getSettings(req.ctx.vendorId, r.facility_id, 'general').rules_text, surveys: req.ctx.portal === 'resident' ? mySurveys(req.ctx).length : 0, menu: menuFor(req.ctx.vendorId, r.facility_id, today()),
     counts: { parcels: db.val("SELECT COUNT(*) FROM parcels WHERE resident_id=? AND status='waiting'", r.id), visitors: db.val("SELECT COUNT(*) FROM visitors WHERE resident_id=? AND status='waiting'", r.id), complaints: db.val("SELECT COUNT(*) FROM complaints WHERE resident_id=? AND status NOT IN ('closed','merged')", r.id), leaves: db.val("SELECT COUNT(*) FROM leaves WHERE resident_id=? AND status='pending_parent'", r.id), notices: db.val('SELECT COUNT(*) FROM notice_receipts WHERE user_id=? AND read_at IS NULL', req.ctx.user.id) } });
 });
 api.post('/my/rules-otp', clientOnly, (req, res) => { auth.rateLimit(`rules:${req.ctx.user.id}`, 5, 15); const code = tx(() => requestRulesOtp(req.ctx, Number(req.body.stay_id))); res.json({ ok: true, ...(config.showOtp ? { dev_code: code } : {}) }); });

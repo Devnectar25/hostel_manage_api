@@ -20,6 +20,7 @@ async function open({ url, dir }) {
     };
     await connect();
     return {
+      close: () => client?.end(),
       async run(sql, params, { retry }) {
         try { const r = await (client ?? (await connect())).query(params ? { text: sql, values: params } : sql); return pick(Array.isArray(r) ? r.at(-1) : r); } catch (e) {
           // A lost connection outside a transaction is safe to retry once on a fresh one.
@@ -33,6 +34,7 @@ async function open({ url, dir }) {
   const db = new PGlite({ ...(dir ? { dataDir: dir } : {}), parsers: { [INT8]: toNumber, [NUMERIC]: toNumber } });
   await db.waitReady;
   return {
+    close: () => db.close(), // writes everything out, so the folder is never left half-written
     async run(sql, params) {
       if (params) { const r = await db.query(sql, params); return { rows: r.rows, rowCount: r.affectedRows ?? 0 }; }
       const all = await db.exec(sql); const r = all.at(-1); return { rows: r?.rows ?? [], rowCount: r?.affectedRows ?? 0 };
@@ -46,8 +48,13 @@ function start() {
   const ready = open({ url, dir });
   ready.catch(() => {}); // a failed connection is reported to each query instead of crashing the thread
   let inTx = false;
-  port.on('message', async ({ sql, params, tx }) => {
+  port.on('message', async ({ sql, params, tx, close }) => {
     let reply;
+    if (close) {
+      try { await (await ready).close?.(); } catch { /* already gone */ }
+      port.postMessage({}); Atomics.store(signal, 0, 1); Atomics.notify(signal, 0);
+      return;
+    }
     try {
       const conn = await ready;
       const binary = params?.map((v) => (v instanceof Uint8Array && !Buffer.isBuffer(v) ? Buffer.from(v.buffer, v.byteOffset, v.byteLength) : v));
