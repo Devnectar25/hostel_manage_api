@@ -23,6 +23,8 @@ const perFacility = (fn) => () => {
 function purge() {
   const year = addDays(today(), -400); // audit entries are kept for more than a year (NFR-11)
   db.run('DELETE FROM sessions WHERE expires_at<?', nowIso()); db.run('DELETE FROM otps WHERE expires_at<?', new Date(clock.now() - 3 * 864e5).toISOString()); db.run('DELETE FROM rate_limits WHERE at<?', clock.now().getTime() - 864e5);
+  // Face data: unused challenges go after a day, replaced templates after 30 days, check history like the audit log.
+  db.run('DELETE FROM face_challenges WHERE created_at<?', new Date(clock.now() - 864e5).toISOString()); db.run("DELETE FROM face_samples WHERE status='retired' AND retired_at<?", addDays(today(), -30)); db.run('DELETE FROM face_logs WHERE at<?', year);
   db.run('DELETE FROM audit_log WHERE at<?', year); db.run("DELETE FROM outbox WHERE status='sent' AND at<?", addDays(today(), -90)); db.run('DELETE FROM notifications WHERE read_at IS NOT NULL AND at<?', addDays(today(), -90)); db.run('DELETE FROM synced WHERE at<?', addDays(today(), -30));
 }
 async function scheduledReports() {

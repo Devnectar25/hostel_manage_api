@@ -16,6 +16,7 @@ export const EVENTS = {
   leave_requested: ev('Leave needs approval', [...std, 'sms'], 'Leave request from {name}', '{name} ({room}) requested {type} leave from {from} to {to}. {otp}'),
   leave_status: ev('Leave status', std, 'Leave {status}', 'Hi {name}, your leave from {from} to {to} is {status}.'),
   late_return: ev('Late return', [...std, 'sms'], '{name} has not returned', '{name} ({room}) was due back at {to} and has not returned on time.', { urgent: true }),
+  face_failures: ev('Repeated failed face checks', std, 'Face check failing for {name}', '{name} ({room}) failed the face check {count} times in 15 minutes. Check in person, and re-register the face if their appearance has changed.'),
   absent_alert: ev('Absent alert', [...std, 'sms'], '{name} was absent', '{name} ({room}) was marked absent at {roll_call} on {date} without approved leave.', { urgent: true }),
   parcel_arrived: ev('Parcel arrived', [...std, 'sms'], 'Parcel from {courier}', 'Hi {name}, your parcel is at the gate. Pickup code: {code}'),
   parcel_reminder: ev('Parcel reminder', std, 'Parcel waiting', 'Hi {name}, your parcel from {courier} is still at the gate. Pickup code: {code}'),

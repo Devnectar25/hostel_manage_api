@@ -11,6 +11,8 @@ if (!process.env.VERCEL) {
     if (!db.val('SELECT COUNT(*) FROM users')) console.log('The database is empty. Run "npm run seed" to add demo data.');
   });
   if (process.env.JOBS !== 'off') startJobs();
-  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => server.close(() => process.exit(0)));
+  // Exit straight away: queries run synchronously, so no transaction can be half done here, and the exit handler
+  // in db.js closes the database cleanly. Waiting for idle keep-alive connections could stall a --watch restart.
+  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { server.close(); process.exit(0); });
 }
 export default app;

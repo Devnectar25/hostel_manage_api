@@ -221,7 +221,7 @@ export function runVisitors(ctx, facilityId) {
 
 /* ---------- guest house (FR-GH) ---------- */
 resource('guest_rooms', {
-  title: 'Guest room', plural: 'Guest rooms', module: 'guesthouse', label: "t.name||' (₹'||(t.tariff/100)||'/night)'", sort: 't.name', optionsWhere: "t.status='active'", portal: { resident: facilityWide, parent: facilityWide },
+  title: 'Guest room', plural: 'Guest rooms', module: 'guesthouse', label: "t.name||' (₹'||trim_scale(round(t.tariff/100.0, 2))||'/night)'", sort: 't.name', optionsWhere: "t.status='active'", portal: { resident: facilityWide, parent: facilityWide },
   fields: { name: f.text('Room name', { required: true, list: true }), type: f.select('Type', ['standard', 'deluxe', 'family'], { required: true, list: true, filter: true }), capacity: f.number('Guests allowed', { required: true, min: 1, max: 10, integer: true, default: 2, list: true }), tariff: f.money('Tariff per night', { required: true, min: 100, list: true }), status: f.select('Status', ['active', 'inactive'], { default: 'active', list: true, filter: true }) },
 });
 /** Guests who stay past their booked date keep the room until they check out. */

@@ -282,7 +282,7 @@ resource('attendance', {
   title: 'Attendance record', plural: 'Attendance records', module: 'attendance', label: "'Attendance #'||t.id", search: ['resident_id'], dateField: 'date', sort: 't.date DESC, t.id DESC', no: ['create', 'edit', 'delete'], unique: ['roll_call_id, resident_id'], portal: own,
   fields: {
     resident_id: f.ref('Resident', 'residents', { list: true, filter: true }), roll_call_id: f.ref('Roll call', 'roll_calls', { list: true, foreign: true }), date: f.date('Date', { list: true }), status: f.select('Status', ATT, { list: true, filter: true }),
-    mode: f.select('Mode', ['manual', 'qr', 'app', 'device', 'auto'], { list: true, filter: true }), marked_at: f.datetime('Marked at', { list: true }), selfie: f.file('Selfie'), distance: f.number('Distance (m)'), correction: f.text('Correction reason', { list: true }),
+    mode: f.select('Mode', ['manual', 'qr', 'app', 'face', 'device', 'auto'], { list: true, filter: true }), marked_at: f.datetime('Marked at', { list: true }), selfie: f.file('Selfie'), distance: f.number('Distance (m)'), correction: f.text('Correction reason', { list: true }),
   },
   actions: {
     correct: {
@@ -296,7 +296,7 @@ const living = (facilityId) => db.all("SELECT id FROM residents WHERE facility_i
 export function mark(ctx, call, residentId, wanted, mode, extra = {}) {
   const grace = getSettings(ctx.vendorId, call.facility_id, 'attendance').late_after_minutes;
   // Only a person checking in is measured against the clock. Staff decide for themselves, and a second scan changes nothing.
-  const self = ['qr', 'app', 'device'].includes(mode); const status = self && wanted === 'present' && clock.now() - at(call.date, call.time) > grace * 6e4 ? 'late' : wanted;
+  const self = ['qr', 'app', 'face', 'device'].includes(mode); const status = self && wanted === 'present' && clock.now() - at(call.date, call.time) > grace * 6e4 ? 'late' : wanted;
   const prev = db.get('SELECT id, status FROM attendance WHERE roll_call_id=? AND resident_id=?', call.id, residentId); if (self && ['present', 'late'].includes(prev?.status)) return prev.status;
   const data = { status, mode, marked_at: nowIso(), ...extra };
   if (!prev) insert(ctx, 'attendance', { facility_id: call.facility_id, resident_id: residentId, roll_call_id: call.id, date: call.date, ...data });
