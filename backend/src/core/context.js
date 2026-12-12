@@ -1,0 +1,67 @@
+import { db } from './db.js';
+import { AppError, forbidden, nowIso } from './util.js';
+
+const parse = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
+const ids = (rows) => rows.map((r) => r.id);
+export const IN = 'IN (SELECT value FROM json_each(?))';
+
+/** Who is asking and which data they may touch. Every query is filtered through this object. */
+export function buildContext(user, { facility, ip, vendorOverride } = {}) {
+  const ctx = { user, ip, portal: user.portal, vendorId: user.vendor_id, facilityIds: [], active: [], floorIds: null, residentIds: [], perms: {}, level: 0, limit: 0, roleName: '' };
+  if (user.portal === 'platform') {
+    if (!vendorOverride) return ctx;
+    ctx.portal = 'staff'; ctx.vendorId = vendorOverride; ctx.support = true;
+  }
+  if (ctx.portal === 'staff') {
+    const role = ctx.support
+      ? db.get('SELECT * FROM roles WHERE vendor_id=? AND system=1', ctx.vendorId)
+      : db.get('SELECT * FROM roles WHERE id=? AND vendor_id=?', user.role_id, ctx.vendorId);
+    if (!role) throw forbidden('Your account has no role. Ask your administrator.');
+    Object.assign(ctx, {
+      perms: parse(role.permissions, {}), roleName: role.name, roleId: role.id, home: role.home, level: role.level ?? 0,
+      limit: role.approval_limit, assignedOnly: Boolean(role.assigned_only), owner: Boolean(role.system),
+    });
+    const mine = parse(user.facility_ids, []);
+    ctx.facilityIds = ids(db.all('SELECT id FROM facilities WHERE vendor_id=?', ctx.vendorId)).filter((id) => ctx.owner || mine.includes(id));
+    const blocks = user.block_ids ?? '[]'; const floors = user.floor_ids ?? '[]';
+    if (!ctx.owner && (parse(blocks, []).length || parse(floors, []).length)) {
+      ctx.floorIds = ids(db.all(`SELECT id FROM floors WHERE vendor_id=? AND (id ${IN} OR block_id ${IN})`, ctx.vendorId, floors, blocks));
+    }
+  } else {
+    ctx.residentIds = ctx.portal === 'resident' ? [user.resident_id] : db.all('SELECT resident_id id FROM guardians WHERE user_id=?', user.id).map((r) => r.id);
+    ctx.facilityIds = db.all(`SELECT DISTINCT facility_id id FROM residents WHERE id ${IN}`, JSON.stringify(ctx.residentIds)).map((r) => r.id);
+  }
+  ctx.active = ctx.facilityIds;
+  if (facility && facility !== 'all') {
+    const id = Number(facility);
+    if (!ctx.facilityIds.includes(id)) throw new AppError(403, 'You do not have access to this facility');
+    ctx.active = [id];
+  }
+  return ctx;
+}
+
+/** Context for background jobs and system-generated records. */
+export function systemContext(vendorId, facilityIds) {
+  const list = facilityIds ?? ids(db.all('SELECT id FROM facilities WHERE vendor_id=?', vendorId));
+  return { system: true, portal: 'staff', owner: true, user: { id: null, name: 'System' }, vendorId, facilityIds: list, active: list, floorIds: null, residentIds: [], perms: {}, level: 9, limit: null };
+}
+
+export const isClient = (ctx) => ctx.portal === 'resident' || ctx.portal === 'parent';
+export const can = (ctx, module, action = 'view') => Boolean(ctx.system || (ctx.portal === 'staff' && ctx.perms[module]?.includes(action)));
+export function need(ctx, module, action = 'view') { if (!can(ctx, module, action)) throw forbidden(); }
+/** Enforces the configurable approval limit of a role (FR-ROLE-05). */
+export function needLimit(ctx, amount) {
+  if (ctx.system || ctx.limit == null) return;
+  if (amount > ctx.limit) throw forbidden(`This amount is above your approval limit of ₹${ctx.limit / 100}. Ask someone with a higher limit.`);
+}
+
+export function audit(ctx, action, entity, entityId, before, after, facilityId) {
+  db.insert('audit_log', {
+    vendor_id: ctx.vendorId ?? null, facility_id: facilityId ?? after?.facility_id ?? before?.facility_id ?? null, user_id: ctx.user?.id ?? null,
+    user_name: `${ctx.user?.name ?? 'System'}${ctx.support ? ' (support access)' : ''}`, action, entity, entity_id: entityId ?? null,
+    before: before ? JSON.stringify(before) : null, after: after ? JSON.stringify(after) : null, ip: ctx.ip ?? null, at: nowIso(),
+  });
+}
+export function activity(ctx, entity, id, text, note = null, files = null) {
+  db.insert('activity', { entity, entity_id: id, user_id: ctx.user?.id ?? null, user_name: ctx.user?.name ?? 'System', text, note: note || null, files: files?.length ? files : null, at: nowIso() });
+}

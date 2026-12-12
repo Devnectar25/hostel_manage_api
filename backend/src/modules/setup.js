@@ -1,0 +1,208 @@
+import { f } from '../../../shared/fields.js';
+import { hydrate, resource, resources } from '../core/registry.js';
+import { db } from '../core/db.js';
+import { change, insert } from '../core/engine.js';
+import { audit } from '../core/context.js';
+import { checkNewPassword, endUserSessions } from '../core/auth.js';
+import { ROLE_TEMPLATES, MODULES, ACTIONS } from '../core/permissions.js';
+import { copySettings } from '../core/settings.js';
+import { bad, conflict, fieldError, forbidden } from '../core/util.js';
+import { DEFAULT_HEADS } from './billing-defaults.js';
+import { DEFAULT_FINES } from './charges.js';
+
+export const GST_RE = '^\\d{2}[A-Z]{5}\\d{4}[A-Z][A-Z\\d]Z[A-Z\\d]$';
+/** Setup lists that can be copied between facilities: which columns identify a record, and whether the copy replaces an existing one. */
+const COPIES = {
+  fee_plans: { label: 'Fee plans', by: ['name'] }, menus: { label: 'Food menu', by: ['kind', 'week', 'weekday', 'date', 'meal'] }, amenities: { label: 'Amenities', by: ['name'] }, sla_rules: { label: 'Complaint rules', by: ['category', 'priority'], replace: true }, fine_types: { label: 'Fine types', by: ['code'], replace: true },
+  laundry_rates: { label: 'Laundry rates', by: ['item'] }, laundry_plans: { label: 'Laundry plans', by: ['name'] }, response_checklists: { label: 'Emergency checklists', by: ['type'], replace: true }, emergency_contacts: { label: 'Emergency contacts', by: ['name'] },
+};
+function copyLists(ctx, names, from, to) {
+  let n = 0;
+  for (const name of names) {
+    const { by, replace } = COPIES[name]; const keys = resources[name].columns.map(([k]) => k);
+    for (const row of db.all(`SELECT * FROM ${name} WHERE facility_id=?`, from)) {
+      const data = hydrate(resources[name], Object.fromEntries(keys.map((k) => [k, row[k]])));
+      // A rule can only name staff who work in the new facility.
+      if (data.assignee && !JSON.parse(db.val('SELECT facility_ids FROM users WHERE id=?', data.assignee) || '[]').includes(to)) data.assignee = null;
+      const old = db.val(`SELECT id FROM ${name} WHERE facility_id=? AND ${by.map((k) => `${k} IS ?`).join(' AND ')}`, to, ...by.map((k) => row[k]));
+      if (old && !replace) continue;
+      if (old) change(ctx, name, old, data, 'copy settings'); else insert(ctx, name, { ...data, facility_id: to }); n++;
+    }
+  }
+  return n;
+}
+export const ROOM_TYPES = ['single', 'double', 'triple', 'dormitory'];
+const ACTIVE = f.select('Status', ['active', 'inactive'], { default: 'active', list: true, filter: true });
+
+resource('vendors', {
+  title: 'Vendor', plural: 'Vendors', scope: 'platform', module: 'platform', label: 't.name', search: ['email', 'phone'],
+  fields: {
+    name: f.text('Business name', { required: true, list: true }), legal_name: f.text('Legal name'), contact_name: f.text('Contact person', { required: true, list: true }),
+    email: f.email('Email', { required: true, list: true }), phone: f.phone('Phone', { required: true, list: true }),
+    logo: f.file('Logo'), brand_color: f.color('Brand colour', { default: '#1557c7' }),
+    plan: f.select('Subscription plan', ['trial', 'standard', 'premium'], { default: 'trial', list: true, filter: true }),
+    subscription_until: f.date('Subscription valid until', { list: true }), max_facilities: f.number('Facility limit', { min: 1, integer: true, default: 5 }),
+    status: f.select('Status', ['active', 'suspended'], { default: 'active', list: true, filter: true }),
+    admin_name: f.text('Admin name', { required: true, create: true, virtual: true }), admin_email: f.email('Admin login email', { required: true, create: true, virtual: true }),
+    admin_password: f.password('Admin password', { required: true, create: true, virtual: true, help: 'At least 8 characters with a letter and a number' }),
+  },
+  computed: { facilities: { label: 'Facilities', type: 'number', list: true, sql: 'SELECT COUNT(*) FROM facilities WHERE vendor_id=t.id' } },
+  hooks: {
+    // A vendor may edit its own profile and branding, but not its subscription.
+    before: (ctx, data, prev) => (prev && ctx.portal !== 'platform' ? { plan: prev.plan, status: prev.status, max_facilities: prev.max_facilities, subscription_until: prev.subscription_until } : {}),
+    created(ctx, vendor, data) {
+      const vctx = { ...ctx, vendorId: vendor.id };
+      let adminRole;
+      for (const r of ROLE_TEMPLATES) { const role = insert(vctx, 'roles', r); adminRole ??= role.id; }
+      for (const h of DEFAULT_HEADS) insert(vctx, 'charge_heads', h);
+      if (db.get("SELECT 1 x FROM users WHERE email=? AND portal IN ('staff','platform')", data.admin_email)) throw fieldError('admin_email', 'This email already has an account');
+      insert(vctx, 'users', { name: data.admin_name, email: data.admin_email, password_hash: checkNewPassword(data.admin_password), portal: 'staff', role_id: adminRole, status: 'active' });
+    },
+  },
+});
+
+resource('facilities', {
+  title: 'Facility', plural: 'Facilities', scope: 'vendor', module: 'facilities', label: 't.name', search: ['code', 'city'], sort: 't.name', optionsWhere: "t.status='active'",
+  unique: ['vendor_id, code', 'vendor_id, invoice_prefix'], duplicate: 'Another facility already uses this code or invoice prefix',
+  portal: { resident: { options: true }, parent: { options: true } },
+  fields: {
+    name: f.text('Facility name', { required: true, list: true }), code: f.text('Short code', { required: true, max: 10, pattern: '^[A-Za-z0-9-]+$', patternHint: 'can use letters, numbers and hyphens', list: true }),
+    type: f.select('Type', [{ value: 'boys', label: 'Boys' }, { value: 'girls', label: 'Girls' }, { value: 'coliving', label: 'Co-living' }, { value: 'working', label: 'Working professionals' }], { required: true, list: true, filter: true }),
+    capacity: f.number('Planned capacity (beds)', { min: 1, integer: true }), address: f.textarea('Address', { required: true }), city: f.text('City', { required: true, list: true }),
+    state: f.text('State', { required: true }), pincode: f.text('PIN code', { pattern: '^[1-9]\\d{5}$', patternHint: 'must be 6 digits', required: true }),
+    contact_phone: f.phone('Contact phone', { required: true }), contact_email: f.email('Contact email'), logo: f.file('Logo'),
+    legal_entity: f.text('Legal entity on invoices', { required: true }), gstin: f.text('GSTIN', { pattern: GST_RE, patternHint: 'must be a valid 15-character GSTIN' }),
+    invoice_prefix: f.text('Invoice prefix', { required: true, max: 6, pattern: '^[A-Z0-9]+$', patternHint: 'can use capital letters and numbers' }),
+    latitude: f.number('Latitude', { min: -90, max: 90, help: 'Used for app check-in' }), longitude: f.number('Longitude', { min: -180, max: 180 }), status: ACTIVE,
+  },
+  computed: {
+    beds: { label: 'Beds', type: 'number', list: true, sql: 'SELECT COUNT(*) FROM beds WHERE facility_id=t.id' },
+    occupied: { label: 'Occupied', type: 'number', list: true, sql: "SELECT COUNT(*) FROM beds WHERE facility_id=t.id AND status='occupied'" },
+  },
+  hooks: {
+    before(ctx, data, prev) {
+      if (!prev) {
+        if (!ctx.owner) throw forbidden('Only the Vendor Admin can create facilities');
+        const max = db.val('SELECT max_facilities FROM vendors WHERE id=?', ctx.vendorId);
+        if (max && db.val('SELECT COUNT(*) FROM facilities WHERE vendor_id=?', ctx.vendorId) >= max) throw conflict(`Your plan allows ${max} facilities. Contact support to add more.`);
+        ctx.facilityIds = [...ctx.facilityIds];
+      } else if (data.status === 'inactive' && prev.status === 'active' && db.val("SELECT COUNT(*) FROM allotments WHERE facility_id=? AND status='active'", prev.id)) throw conflict('Residents still live here. Move or check them out first.');
+    },
+    created(ctx, row) { ctx.facilityIds.push(row.id); for (const [code, name, amount] of DEFAULT_FINES) insert(ctx, 'fine_types', { facility_id: row.id, code, name, amount, status: 'active' }); },
+  },
+  actions: {
+    copy_settings: { label: 'Copy settings from…', fields: { from: f.ref('Copy from facility', 'facilities', { required: true }), lists: f.multi('Also copy', Object.entries(COPIES).map(([value, x]) => ({ value, label: x.label })), { default: Object.keys(COPIES), help: 'Records with the same name are kept. Complaint rules, fine types and checklists are replaced.' }) }, run(ctx, row, d) { if (d.from === row.id) throw fieldError('from', 'Choose a different facility'); copySettings(ctx.vendorId, d.from, row.id); const n = copyLists(ctx, d.lists ?? [], d.from, row.id); audit(ctx, 'copy settings', 'facilities', row.id, null, { from: d.from, lists: d.lists, records: n }, row.id); return { message: `Settings and ${n} records copied` }; } },
+  },
+});
+
+resource('blocks', { title: 'Block', plural: 'Blocks', module: 'facilities', label: 't.name', sort: 't.name', importable: true, unique: ['facility_id, name'], duplicate: 'This block already exists', fields: { name: f.text('Block name', { required: true, max: 50, list: true }) }, computed: { rooms: { label: 'Rooms', type: 'number', list: true, sql: 'SELECT COUNT(*) FROM rooms r JOIN floors fl ON fl.id=r.floor_id WHERE fl.block_id=t.id' } } });
+resource('floors', {
+  title: 'Floor', plural: 'Floors', module: 'facilities', label: "(SELECT name FROM blocks WHERE id=t.block_id)||' / '||t.name", sort: 't.block_id, t.level', importable: true, unique: ['block_id, name'], duplicate: 'This floor already exists in the block',
+  fields: { block_id: f.ref('Block', 'blocks', { required: true, list: true, filter: true }), name: f.text('Floor name', { required: true, max: 50, list: true }), level: f.number('Level (0 = ground)', { required: true, min: -3, max: 100, integer: true, list: true }) },
+});
+
+const roomFields = {
+  type: f.select('Room type', ROOM_TYPES, { required: true, list: true, filter: true }), ac: f.bool('Air conditioned', { list: true, filter: true }),
+  bath: f.select('Bathroom', ['attached', 'common'], { default: 'common', list: true, filter: true }),
+};
+const bedsFor = { single: 1, double: 2, triple: 3 };
+function makeRoom(ctx, data, beds) {
+  const room = insert(ctx, 'rooms', { status: 'active', ...data });
+  for (let i = 0; i < beds; i++) insert(ctx, 'beds', { facility_id: room.facility_id, room_id: room.id, code: i < 26 ? String.fromCharCode(65 + i) : `B${i + 1}`, status: 'available' });
+  return room;
+}
+resource('rooms', {
+  title: 'Room', plural: 'Rooms', module: 'facilities', label: 't.number', sort: 't.floor_id, t.number', importable: true, unique: ['facility_id, number'], duplicate: 'This room number already exists in the facility',
+  portal: { resident: { options: true }, parent: {} },
+  fields: {
+    floor_id: f.ref('Floor', 'floors', { required: true, list: true, filter: true }), number: f.text('Room number', { required: true, max: 20, list: true }), ...roomFields,
+    beds_count: f.number('Beds to create', { create: true, virtual: true, min: 0, max: 60, integer: true, help: 'Leave blank to use the room type' }), status: ACTIVE, notes: f.textarea('Notes'),
+  },
+  computed: { beds: { label: 'Beds', type: 'number', list: true, sql: 'SELECT COUNT(*) FROM beds WHERE room_id=t.id' }, free: { label: 'Free', type: 'number', list: true, sql: "SELECT COUNT(*) FROM beds WHERE room_id=t.id AND status='available'" } },
+  hooks: {
+    created(ctx, room, data) { const n = data.beds_count ?? bedsFor[data.type] ?? 4; for (let i = 0; i < n; i++) insert(ctx, 'beds', { facility_id: room.facility_id, room_id: room.id, code: i < 26 ? String.fromCharCode(65 + i) : `B${i + 1}`, status: 'available' }); },
+    before(ctx, data, prev) { if (prev && data.status === 'inactive' && prev.status === 'active' && db.val("SELECT COUNT(*) FROM beds WHERE room_id=? AND status IN ('occupied','reserved')", prev.id)) throw conflict('This room has occupied or reserved beds'); },
+    remove(ctx, room) { if (db.val("SELECT COUNT(*) FROM beds WHERE room_id=? AND status<>'available'", room.id)) throw conflict('Only rooms whose beds are all available can be deleted'); if (db.val('SELECT COUNT(*) FROM allotments WHERE bed_id IN (SELECT id FROM beds WHERE room_id=?)', room.id)) throw conflict('This room has stay history. Deactivate it instead.'); db.run('DELETE FROM beds WHERE room_id=?', room.id); },
+  },
+  bulk: {
+    generate: {
+      label: 'Generate rooms', help: 'Creates a range of rooms with beds, for example 101 to 110.',
+      fields: {
+        floor_id: f.ref('Floor', 'floors', { required: true }), prefix: f.text('Number prefix', { max: 10 }), from: f.number('From number', { required: true, min: 0, max: 99999, integer: true }), to: f.number('To number', { required: true, min: 0, max: 99999, integer: true }),
+        ...Object.fromEntries(Object.entries(roomFields).map(([k, x]) => [k, { ...x, list: undefined }])), beds: f.number('Beds per room', { min: 1, max: 60, integer: true, help: 'Leave blank to use the room type' }),
+      },
+      run(ctx, d) {
+        if (d.to < d.from) throw fieldError('to', 'Must be the same as or after the first number');
+        if (d.to - d.from >= 200) throw bad('Create up to 200 rooms at a time');
+        const n = d.beds ?? bedsFor[d.type] ?? 4;
+        for (let i = d.from; i <= d.to; i++) makeRoom(ctx, { facility_id: d.facility_id, floor_id: d.floor_id, number: `${d.prefix ?? ''}${i}`, type: d.type, ac: d.ac, bath: d.bath }, n);
+        return { message: `Created ${d.to - d.from + 1} rooms with ${n} beds each` };
+      },
+    },
+  },
+});
+
+resource('beds', {
+  title: 'Bed', plural: 'Beds', module: 'facilities', label: "(SELECT number FROM rooms WHERE id=t.room_id)||'-'||t.code", sort: 't.room_id, t.code', importable: true, unique: ['room_id, code'], duplicate: 'This bed already exists in the room',
+  fields: {
+    room_id: f.ref('Room', 'rooms', { required: true, list: true, filter: true }), code: f.text('Bed code', { required: true, max: 10, list: true }),
+    status: f.select('Status', ['available', 'occupied', 'reserved', { value: 'maintenance', label: 'Under maintenance' }, 'blocked'], { default: 'available', form: false, list: true, filter: true }),
+  },
+  computed: { resident: { label: 'Resident', type: 'text', list: true, sql: 'SELECT name FROM residents WHERE bed_id=t.id' }, floor: { label: 'Floor', type: 'text', list: true, sql: 'SELECT fl.name FROM rooms r JOIN floors fl ON fl.id=r.floor_id WHERE r.id=t.room_id' } },
+  hooks: { remove(ctx, bed) { if (bed.status !== 'available') throw conflict('Only an available bed can be deleted'); } },
+  actions: {
+    set_status: { label: 'Change status', when: (r) => !['occupied', 'reserved'].includes(r.status), fields: { status: f.select('Status', ['available', { value: 'maintenance', label: 'Under maintenance' }, 'blocked'], { required: true }) }, run: (ctx, row, d) => { change(ctx, 'beds', row.id, d); } },
+  },
+});
+
+resource('roles', {
+  title: 'Role', plural: 'Roles', scope: 'vendor', module: 'users', label: 't.name', sort: 't.level DESC, t.name', unique: ['vendor_id, name'], duplicate: 'A role with this name already exists',
+  fields: {
+    name: f.text('Role name', { required: true, max: 60, list: true }), level: f.number('Seniority (0 staff, 1 warden, 2 manager)', { required: true, min: 0, max: 2, integer: true, default: 0, list: true }),
+    approval_limit: f.money('Approval limit per item (blank = unlimited)', { list: true, help: 'For waivers, refunds, credit notes and concessions' }),
+    assigned_only: f.bool('Sees only tasks assigned to them'), home: f.select('Start screen', [{ value: 'dashboard', label: 'Dashboard' }, { value: 'gate', label: 'Gate console' }], { default: 'dashboard' }),
+    permissions: f.json('Permissions', { required: true }), system: f.number('System role', { form: false }),
+  },
+  computed: { users: { label: 'Users', type: 'number', list: true, sql: 'SELECT COUNT(*) FROM users WHERE role_id=t.id' } },
+  locked: (r) => Boolean(r.system),
+  hooks: {
+    before(ctx, data) {
+      if (!ctx.owner) throw forbidden('Only the Vendor Admin can manage roles');
+      if (!data.permissions) return;
+      const clean = {};
+      for (const [m, acts] of Object.entries(data.permissions)) if (Object.hasOwn(MODULES, m) && Array.isArray(acts)) { const ok = ACTIONS.filter((a) => acts.includes(a)); if (ok.length) clean[m] = ok.includes('view') ? ok : ['view', ...ok]; }
+      if (!Object.keys(clean).length) throw fieldError('permissions', 'Select at least one permission');
+      return { permissions: clean };
+    },
+  },
+});
+
+resource('users', {
+  title: 'Staff user', plural: 'Staff users', scope: 'vendor', vendorOptional: true, module: 'users', label: 't.name', search: ['email', 'phone'], sort: 't.name',
+  staffWhere: (ctx) => (ctx.owner ? ["t.portal='staff'"] : ["t.portal='staff' AND EXISTS (SELECT 1 FROM json_each(t.facility_ids) WHERE value IN (SELECT value FROM json_each(?)))", JSON.stringify(ctx.facilityIds)]),
+  optionsWhere: "t.status='active'", duplicate: 'This email already has an account',
+  fields: {
+    name: f.text('Full name', { required: true, list: true }), email: f.email('Login email', { required: true, list: true }), phone: f.phone('Mobile', { required: true, list: true }),
+    role_id: f.ref('Role', 'roles', { required: true, list: true, filter: true }), facility_ids: f.refs('Facilities', 'facilities', { list: true, help: 'Vendor Admins always see every facility' }),
+    block_ids: f.refs('Limit to blocks (optional)', 'blocks'), floor_ids: f.refs('Limit to floors (optional)', 'floors'), status: ACTIVE,
+    password: f.password('Password', { virtual: true, secret: true, help: 'Required for new users. Leave blank to keep the current password.' }),
+    password_hash: f.text('', { secret: true, form: false }), totp_secret: f.text('', { secret: true, form: false }), totp_on: f.bool('Two-factor on', { form: false, list: true }),
+    portal: f.text('', { form: false, secret: true }), resident_id: f.ref('Resident', 'residents', { form: false, secret: true, foreign: true }), last_login: f.datetime('Last sign-in', { form: false, list: true }), consent_at: f.datetime('Privacy consent', { form: false }),
+  },
+  hooks: {
+    before(ctx, data, prev) {
+      const role = db.get('SELECT system, level FROM roles WHERE id=?', data.role_id ?? prev?.role_id);
+      const prevRole = prev && db.get('SELECT system, level FROM roles WHERE id=?', prev.role_id);
+      if (!ctx.owner && (role.system || (role.level ?? 0) >= ctx.level || (prevRole && (prevRole.level ?? 0) >= ctx.level))) throw forbidden('You can only manage users with a lower role than yours');
+      if (!role.system && !(data.facility_ids ?? prev?.facility_ids ?? []).length) throw fieldError('facility_ids', 'Assign at least one facility');
+      if (prev?.id === ctx.user.id && (data.status === 'inactive' || (data.role_id && data.role_id !== prev.role_id))) throw conflict('You cannot change your own role or deactivate yourself');
+      const email = data.email ?? prev?.email;
+      const clash = db.get("SELECT id FROM users WHERE email=? AND portal IN ('staff','platform') AND id<>?", email, prev?.id ?? 0);
+      if (clash) throw fieldError('email', 'This email already has an account');
+      if (!prev && !data.password) throw fieldError('password', 'Password is required');
+      return { ...(data.password ? { password_hash: checkNewPassword(data.password) } : {}), ...(prev ? {} : { portal: 'staff' }) };
+    },
+    updated(ctx, row, prev, data) { if (data.status === 'inactive' || data.password || (data.role_id && data.role_id !== prev.role_id)) endUserSessions(row.id); },
+    remove(ctx, row) { if (row.id === ctx.user.id) throw conflict('You cannot delete yourself'); db.run('DELETE FROM sessions WHERE user_id=?', row.id); },
+  },
+});
