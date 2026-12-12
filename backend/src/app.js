@@ -23,12 +23,15 @@ import { guestRoomFree, logResident, publicPass, readResidentQr, residentQr, sca
 import './modules/charges.js';
 import { acceptNotice, answerSurvey, headcount, menuFor, myNotices, mySurveys, noticeReceipts, readNotice, surveyResults } from './modules/community.js';
 import * as reports from './modules/reports.js';
+import { waitUntil } from '@vercel/functions';
+import { tick, tickSoon } from './jobs.js';
 
 syncSchema(SYSTEM_SQL + EXTRA_SQL);
 
 export const app = express();
 app.disable('x-powered-by');
-if (config.production) app.set('trust proxy', 1);
+// Vercel replaces X-Forwarded-For with the caller's address, so the whole chain can be trusted there.
+if (config.production) app.set('trust proxy', process.env.VERCEL ? true : 1);
 const api = express.Router();
 
 /* ---------- middleware ---------- */
@@ -40,6 +43,15 @@ app.use((req, res, next) => {
   next();
 });
 api.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+// Serverless: nothing runs between requests, so due jobs run after a response is sent, and once a day from Vercel Cron
+// for quiet days. Each job keeps its own schedule, so extra calls do no harm.
+if (process.env.VERCEL) {
+  app.use((req, res, next) => { res.on('finish', () => { const p = tickSoon(); if (p) waitUntil(p); }); next(); });
+  api.get('/cron', async (req, res) => {
+    if (process.env.CRON_SECRET && req.get('authorization') !== `Bearer ${process.env.CRON_SECRET}`) return res.status(401).json({ error: 'Not allowed' });
+    await tick(); res.json({ ok: true });
+  });
+}
 // Devices authenticate with an API key, so they are handled before the browser checks.
 api.post('/integrations/attendance', express.json({ limit: '10kb' }), (req, res) => res.json(devicePunch(req)));
 // Links sent by SMS, WhatsApp and email to people who may have no account. The code or signature is the key.
@@ -183,9 +195,9 @@ api.get('/notification-rules', staffOnly, (req, res) => { const id = ruleScope(r
 api.put('/notification-rules/:event', staffOnly, (req, res) => {
   const id = ruleScope(req, 'edit'); const { event } = req.params; if (!Object.hasOwn(EVENTS, event)) throw notFound(); const channels = CHANNELS.filter((c) => req.body.channels?.includes(c)); const title = String(req.body.title ?? '').trim().slice(0, 200); const body = String(req.body.body ?? '').trim().slice(0, 1000);
   if (!title || !body) throw bad('Title and message are required'); if (event === 'sos' && !channels.includes('in_app')) throw bad('SOS alerts must stay on in the app');
-  tx(() => { const before = ruleFor(req.ctx.vendorId, id, event); db.run('DELETE FROM notification_rules WHERE vendor_id=? AND facility_id IS ? AND event=?', req.ctx.vendorId, id, event); db.insert('notification_rules', { vendor_id: req.ctx.vendorId, facility_id: id, event, channels, title, body }); audit(req.ctx, 'notification template', event, null, before, { channels, title, body }, id); }); res.json({ ok: true });
+  tx(() => { const before = ruleFor(req.ctx.vendorId, id, event); db.run('DELETE FROM notification_rules WHERE vendor_id=? AND facility_id IS NOT DISTINCT FROM ? AND event=?', req.ctx.vendorId, id, event); db.insert('notification_rules', { vendor_id: req.ctx.vendorId, facility_id: id, event, channels, title, body }); audit(req.ctx, 'notification template', event, null, before, { channels, title, body }, id); }); res.json({ ok: true });
 });
-api.delete('/notification-rules/:event', staffOnly, (req, res) => { const id = ruleScope(req, 'edit'); const { event } = req.params; if (!Object.hasOwn(EVENTS, event)) throw notFound(); tx(() => { const before = ruleFor(req.ctx.vendorId, id, event); db.run('DELETE FROM notification_rules WHERE vendor_id=? AND facility_id IS ? AND event=?', req.ctx.vendorId, id, event); audit(req.ctx, 'notification template reset', event, null, before, ruleFor(req.ctx.vendorId, id, event), id); }); res.json({ ok: true }); });
+api.delete('/notification-rules/:event', staffOnly, (req, res) => { const id = ruleScope(req, 'edit'); const { event } = req.params; if (!Object.hasOwn(EVENTS, event)) throw notFound(); tx(() => { const before = ruleFor(req.ctx.vendorId, id, event); db.run('DELETE FROM notification_rules WHERE vendor_id=? AND facility_id IS NOT DISTINCT FROM ? AND event=?', req.ctx.vendorId, id, event); audit(req.ctx, 'notification template reset', event, null, before, ruleFor(req.ctx.vendorId, id, event), id); }); res.json({ ok: true }); });
 api.get('/outbox', staffOnly, (req, res) => {
   need(req.ctx, 'notifications'); const page = Math.max(Number(req.query.page) || 1, 1); const size = pageSize(req.query.size); const ch = CHANNELS.includes(req.query.channel) ? req.query.channel : null; const where = `vendor_id=? AND (facility_id IS NULL OR facility_id ${IN}) AND (? IS NULL OR channel=?)`; const p = [req.ctx.vendorId, JSON.stringify(req.ctx.active), ch, ch];
   // One-time codes are never shown to staff, except during local testing.
@@ -259,7 +271,7 @@ api.post('/attendance/check-in', clientOnly, (req, res) => {
 });
 function monthGrid(req) {
   const month = String(req.query.month ?? today().slice(0, 7)); if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw bad('Choose a month'); if (!isClient(req.ctx)) need(req.ctx, 'attendance'); const s = engine.scopeWhere(resources.residents, req.ctx, { active: true }); const room = Number(req.query.room_id) || null;
-  const people = db.all(`SELECT t.id, t.name, (SELECT ro.number||'-'||b.code FROM beds b JOIN rooms ro ON ro.id=b.room_id WHERE b.id=t.bed_id) room FROM residents t WHERE ${s.sql} AND (t.status IN ('active','notice') OR EXISTS (SELECT 1 FROM attendance WHERE resident_id=t.id AND date LIKE ?)) AND (? IS NULL OR t.bed_id IN (SELECT id FROM beds WHERE room_id=?)) ORDER BY room IS NULL, room, t.name LIMIT 5000`, ...s.params, `${month}%`, room, room); const rows = db.all(`SELECT resident_id, date, status FROM attendance WHERE date LIKE ? AND resident_id ${IN} ORDER BY id`, `${month}%`, JSON.stringify(people.map((p) => p.id))); const by = {}; const worst = ['present', 'late', 'on_leave', 'absent'];
+  const people = db.all(`SELECT t.id, t.name, (SELECT ro.number||'-'||b.code FROM beds b JOIN rooms ro ON ro.id=b.room_id WHERE b.id=t.bed_id) room FROM residents t WHERE ${s.sql} AND (t.status IN ('active','notice') OR EXISTS (SELECT 1 FROM attendance WHERE resident_id=t.id AND date LIKE ?)) AND (? IS NULL OR t.bed_id IN (SELECT id FROM beds WHERE room_id=?)) ORDER BY room NULLS LAST, t.name LIMIT 5000`, ...s.params, `${month}%`, room, room); const rows = db.all(`SELECT resident_id, date, status FROM attendance WHERE date LIKE ? AND resident_id ${IN} ORDER BY id`, `${month}%`, JSON.stringify(people.map((p) => p.id))); const by = {}; const worst = ['present', 'late', 'on_leave', 'absent'];
   for (const r of rows) { const o = (by[r.resident_id] ??= {}); const d = Number(r.date.slice(8)); if (!o[d] || worst.indexOf(r.status) > worst.indexOf(o[d])) o[d] = r.status; } return { month, days: Number(addDays(addMonths(`${month}-01`, 1), -1).slice(8)), rows: people.map((p) => ({ ...p, days: by[p.id] ?? {} })) };
 }
 api.get('/attendance/month', (req, res) => res.json(monthGrid(req)));

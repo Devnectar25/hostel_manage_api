@@ -1,10 +1,7 @@
 // Scheduled work. Each job is safe to run repeatedly; a failure in one facility does not stop the others.
-import fs from 'node:fs';
-import path from 'node:path';
-import { config } from './config.js';
-import { db, sqlite, tx } from './core/db.js';
+import { db, tx } from './core/db.js';
 import { systemContext, buildContext } from './core/context.js';
-import { deleteFile } from './core/files.js';
+import { deleteFile, putBlob } from './core/files.js';
 import { cell, render } from './core/documents.js';
 import { flushOutbox, notify } from './core/notify.js';
 import { addDays, addMonths, clock, dateOf, nowIso, today } from './core/util.js';
@@ -28,18 +25,6 @@ function purge() {
   db.run('DELETE FROM sessions WHERE expires_at<?', nowIso()); db.run('DELETE FROM otps WHERE expires_at<?', new Date(clock.now() - 3 * 864e5).toISOString()); db.run('DELETE FROM rate_limits WHERE at<?', clock.now().getTime() - 864e5);
   db.run('DELETE FROM audit_log WHERE at<?', year); db.run("DELETE FROM outbox WHERE status='sent' AND at<?", addDays(today(), -90)); db.run('DELETE FROM notifications WHERE read_at IS NOT NULL AND at<?', addDays(today(), -90)); db.run('DELETE FROM synced WHERE at<?', addDays(today(), -30));
 }
-export function backup() {
-  if (config.inMemory) return null;
-  const dir = path.join(config.dataDir, 'backups'); const file = path.join(dir, `hostel-${today()}.db`);
-  if (!fs.existsSync(file)) sqlite.exec(`VACUUM INTO '${file.replaceAll("'", "''")}'`);
-  const keep = addDays(today(), -30); const from = path.join(config.dataDir, 'files'); const to = path.join(dir, 'files'); fs.mkdirSync(to, { recursive: true });
-  // Uploads never change, so only new ones are copied. Deleted ones are kept for 30 days, like the database.
-  const have = new Set(fs.readdirSync(to)); const live = new Set(fs.readdirSync(from));
-  for (const n of live) if (!have.has(n)) fs.copyFileSync(path.join(from, n), path.join(to, n));
-  for (const n of have) { const gone = /\.gone-(.+)$/.exec(n)?.[1]; if (gone ? gone < keep : !live.has(n)) { if (gone) fs.rmSync(path.join(to, n)); else fs.renameSync(path.join(to, n), path.join(to, `${n}.gone-${today()}`)); } }
-  for (const n of fs.readdirSync(dir)) { const d = /^hostel-(\d{4}-\d{2}-\d{2})\.db$/.exec(n)?.[1]; if (d && d < keep) fs.rmSync(path.join(dir, n)); }
-  return file;
-}
 async function scheduledReports() {
   const errors = [];
   for (const s of db.all("SELECT s.* FROM report_schedules s JOIN vendors v ON v.id=s.vendor_id AND v.status='active' WHERE s.status='active'")) {
@@ -51,7 +36,7 @@ async function scheduledReports() {
       const owner = db.get("SELECT * FROM users WHERE id=? AND status='active'", s.created_by); if (!owner) throw new Error('the person who set it up is no longer active');
       const ctx = buildContext(owner.portal === 'platform' ? { ...owner } : owner, { vendorOverride: owner.portal === 'platform' ? s.vendor_id : undefined }); if (s.facility_id) ctx.active = ctx.facilityIds.filter((x) => x === s.facility_id);
       const r = runReport(ctx, s.report, { from, to }); const out = await render(s.format, r.title, `${from} to ${to}`, r.columns, r.rows.map((row) => Object.fromEntries(r.columns.map((c) => [c.key, cell(c.type, row[c.key])]))));
-      const name = `${s.report}-${to}-${s.id}.${out.ext}`; const dir = path.join(config.dataDir, 'reports'); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, name), out.data);
+      const name = `${s.report}-${to}-${s.id}.${out.ext}`; putBlob(`report:${name}`, Buffer.from(out.data)); // the email provider attaches it from here
       tx(() => { for (const email of JSON.parse(s.emails)) notify({ vendorId: s.vendor_id, facilityId: s.facility_id, event: 'report_ready', contact: { email, name: '' }, channels: ['email'], data: { report: REPORTS[s.report].title }, attachment: name }); db.update('report_schedules', s.id, { last_run: day }); });
     } catch (e) { errors.push(`report schedule ${s.id}: ${e.message}`); } // one bad schedule must not stop the others
   }
@@ -74,8 +59,7 @@ export const JOBS = {
   surveys: { daily: 10, run: perFacility(runSurveys) },
   reports: { daily: 6, run: scheduledReports },
   retention: { daily: 2, run: perFacility((ctx, id) => runRetention(ctx, id, deleteFile)) },
-  housekeeping: { daily: 3, run: purge },
-  backup: { daily: 3, run: backup },
+  housekeeping: { daily: 3, run: purge }, // backups are taken by the database host
 };
 export async function runJob(name) {
   let error = null;
@@ -95,3 +79,10 @@ export async function tick() {
   } finally { busy = false; }
 }
 export const startJobs = () => { tick(); return setInterval(tick, 15000); };
+/** For serverless hosts, where nothing runs between requests: runs due jobs at most once a minute per server. */
+let lastTick = 0;
+export function tickSoon() {
+  if (busy || Date.now() - lastTick < 60_000) return null;
+  lastTick = Date.now();
+  return tick().catch((e) => console.error('Scheduled jobs failed', e));
+}

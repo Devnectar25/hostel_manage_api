@@ -52,7 +52,7 @@ resource('notices', {
 });
 function publish(ctx, n) {
   const users = [...new Set(audienceUsers(ctx, n.audience, n.facility_id, n.copy_parents))];
-  for (const u of users) db.run('INSERT OR IGNORE INTO notice_receipts (notice_id, user_id) VALUES (?,?)', n.id, u);
+  for (const u of users) db.run('INSERT INTO notice_receipts (notice_id, user_id) VALUES (?,?) ON CONFLICT DO NOTHING', n.id, u);
   change(ctx, 'notices', n.id, { status: 'published', publish_at: n.publish_at > nowIso() ? nowIso() : n.publish_at }, 'publish');
   notify({ vendorId: ctx.vendorId, facilityId: n.facility_id, event: 'notice_published', users, channels: [...new Set([...ruleFor(ctx.vendorId, n.facility_id, 'notice_published').channels, ...(n.extra_channels ?? [])])], data: { title: n.title, body: n.body.slice(0, 280) }, link: '/notices' });
 }
@@ -61,7 +61,7 @@ export function addLiveNotices(ctx, residentId) {
   const r = residentInfo(residentId); const here = db.get('SELECT ro.id room, ro.floor_id floor, fl.block_id block FROM residents x JOIN beds b ON b.id=x.bed_id JOIN rooms ro ON ro.id=b.room_id JOIN floors fl ON fl.id=ro.floor_id WHERE x.id=?', residentId);
   for (const n of db.all("SELECT id, audience, copy_parents FROM notices WHERE vendor_id=? AND status='published' AND (facility_id IS NULL OR facility_id=?) AND (expires_on IS NULL OR expires_on>=?)", ctx.vendorId, r.facility_id, today())) {
     const a = JSON.parse(n.audience); if (!(['vendor', 'facility'].includes(a.type) || a.ids?.includes(here?.[a.type]))) continue;
-    for (const u of [...residentUsers(residentId), ...(n.copy_parents ? parentUsers(residentId) : [])]) db.run('INSERT OR IGNORE INTO notice_receipts (notice_id, user_id) VALUES (?,?)', n.id, u);
+    for (const u of [...residentUsers(residentId), ...(n.copy_parents ? parentUsers(residentId) : [])]) db.run('INSERT INTO notice_receipts (notice_id, user_id) VALUES (?,?) ON CONFLICT DO NOTHING', n.id, u);
   }
 }
 /** Notices sent to the signed-in person, for staff as well as residents. */
@@ -75,7 +75,7 @@ export function runNotices(ctx) { for (const n of db.all("SELECT * FROM notices 
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((label, i) => ({ value: String(i + 1), label }));
 const weekday = (d) => String(((new Date(`${d}T12:00:00`).getDay() + 6) % 7) + 1);
 resource('menus', {
-  title: 'Menu', plural: 'Menu', module: 'food', label: "t.meal||' – '||COALESCE(t.date, 'day '||t.weekday)", sort: 't.kind, t.week, t.weekday, t.date, t.id', portal: { resident: { view: true, where: () => ['1'] }, parent: { view: true, where: () => ['1'] } },
+  title: 'Menu', plural: 'Menu', module: 'food', label: "t.meal||' – '||COALESCE(t.date, 'day '||t.weekday)", sort: 't.kind, t.week, t.weekday, t.date, t.id', portal: { resident: { view: true, where: () => ['TRUE'] }, parent: { view: true, where: () => ['TRUE'] } },
   fields: {
     kind: f.select('Menu type', [{ value: 'cycle', label: 'Weekly (repeats)' }, { value: 'special', label: 'Special day' }], { required: true, default: 'cycle', list: true, filter: true }), week: f.number('Week of the cycle', { min: 1, max: 4, integer: true, default: 1, when: { kind: 'cycle' }, list: true }), weekday: f.select('Day', DAYS, { required: true, when: { kind: 'cycle' }, list: true, filter: true }),
     date: f.date('Date', { required: true, when: { kind: 'special' }, list: true }), occasion: f.text('Occasion', { required: true, when: { kind: 'special' }, list: true }), meal: f.select('Meal', MEALS, { required: true, list: true, filter: true }),
@@ -116,7 +116,7 @@ export function headcount(ctx, facilityId, date) {
 /* ---------- suggestions (FR-SUG) ---------- */
 const ANON = { id: null, name: 'Anonymous' };
 resource('suggestions', {
-  title: 'Suggestion', plural: 'Suggestions', module: 'suggestions', label: 't.title', search: ['details'], no: ['create', 'edit', 'delete'], portal: { resident: { view: true, create: true, fields: ['title', 'category', 'details', 'anonymous'], where: () => ['1'] } },
+  title: 'Suggestion', plural: 'Suggestions', module: 'suggestions', label: 't.title', search: ['details'], no: ['create', 'edit', 'delete'], portal: { resident: { view: true, create: true, fields: ['title', 'category', 'details', 'anonymous'], where: () => ['TRUE'] } },
   // Anonymous authors are kept out of the list, audit log and timeline.
   createWith: (ctx, d) => insert(d.anonymous ? { ...ctx, user: ANON, ip: null } : ctx, 'suggestions', { ...d, status: 'under_review' }),
   fields: {
@@ -126,7 +126,7 @@ resource('suggestions', {
   computed: { by: { label: 'From', type: 'text', list: true, sql: "CASE WHEN COALESCE(t.anonymous,0)=1 THEN 'Anonymous' ELSE (SELECT name FROM residents WHERE id=t.resident_id) END" }, votes: { label: 'Votes', type: 'number', list: true, sql: 'SELECT COUNT(*) FROM suggestion_votes WHERE suggestion_id=t.id' } },
   present(row, ctx) { delete row.resident_id__label; if (isClient(ctx)) { row.mine = db.val('SELECT resident_id FROM suggestions WHERE id=?', row.id) === ctx.user.resident_id; row.voted = Boolean(db.get('SELECT 1 x FROM suggestion_votes WHERE suggestion_id=? AND user_id=?', row.id, ctx.user.id)); if (!row.mine) row.by = row.anonymous ? 'Anonymous' : 'A resident'; } },
   actions: {
-    vote: { label: 'Upvote', staff: false, portals: ['resident'], when: (r, ctx) => !['implemented', 'declined'].includes(r.status) && getSettings(ctx.vendorId, r.facility_id, 'community').upvotes, run(ctx, r) { if (!db.run('INSERT OR IGNORE INTO suggestion_votes VALUES (?,?)', r.id, ctx.user.id).changes) db.run('DELETE FROM suggestion_votes WHERE suggestion_id=? AND user_id=?', r.id, ctx.user.id); } },
+    vote: { label: 'Upvote', staff: false, portals: ['resident'], when: (r, ctx) => !['implemented', 'declined'].includes(r.status) && getSettings(ctx.vendorId, r.facility_id, 'community').upvotes, run(ctx, r) { if (!db.run('INSERT INTO suggestion_votes VALUES (?,?) ON CONFLICT DO NOTHING', r.id, ctx.user.id).changes) db.run('DELETE FROM suggestion_votes WHERE suggestion_id=? AND user_id=?', r.id, ctx.user.id); } },
     respond: {
       label: 'Respond', tone: 'success', fields: { status: f.select('Status', ['under_review', 'accepted', 'implemented', 'declined'], { required: true }), response: f.textarea('Response shown to the resident', { required: true }) },
       run(ctx, r, d) { transition(ctx, 'suggestions', r, d, `Marked ${d.status.replace('_', ' ')}`, { note: d.response }); tell(ctx, db.val('SELECT resident_id FROM suggestions WHERE id=?', r.id), 'suggestion_update', { title: r.title, status: d.status.replace('_', ' ') }, { link: '/suggestions' }); },
@@ -149,7 +149,7 @@ resource('surveys', {
   actions: { close: { label: 'Close survey', confirm: true, when: (r) => r.status === 'active', run: (ctx, r) => { transition(ctx, 'surveys', r, { status: 'closed' }, 'Closed'); } } },
 });
 resource('survey_responses', { title: 'Survey response', plural: 'Survey responses', module: 'feedback', label: "'Response #'||t.id", no: ['create', 'edit', 'delete'], fields: { survey_id: f.ref('Survey', 'surveys', { list: true, filter: true }), resident_id: f.ref('Resident', 'residents', { list: true }), answers: f.json('Answers'), context: f.text('Context') } });
-function invite(ctx, s, userIds, context = '') { const fresh = userIds.filter((u) => db.run('INSERT OR IGNORE INTO survey_invites (survey_id, user_id, context) VALUES (?,?,?)', s.id, u, context).changes); notify({ vendorId: ctx.vendorId, facilityId: s.facility_id, event: 'survey_invite', users: fresh, data: { title: s.title }, link: '/feedback' }); }
+function invite(ctx, s, userIds, context = '') { const fresh = userIds.filter((u) => db.run('INSERT INTO survey_invites (survey_id, user_id, context) VALUES (?,?,?) ON CONFLICT DO NOTHING', s.id, u, context).changes); notify({ vendorId: ctx.vendorId, facilityId: s.facility_id, event: 'survey_invite', users: fresh, data: { title: s.title }, link: '/feedback' }); }
 function sendSurvey(ctx, s) { if (s.trigger !== 'none' || s.sent || s.from_date > today()) return; invite(ctx, s, audienceUsers(ctx, s.audience, s.facility_id, false)); change(ctx, 'surveys', s.id, { sent: true }); }
 export function triggerSurvey(ctx, event, residentId, context) {
   const r = residentInfo(residentId); const user = db.val("SELECT id FROM users WHERE portal='resident' AND resident_id=?", residentId);

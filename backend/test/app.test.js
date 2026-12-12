@@ -295,7 +295,7 @@ test('unused fees are credited from what was billed, not from today’s plan', a
   const p = await checkedIn(); const stay = staySum(p.id); const pl = db.get('SELECT * FROM fee_plans WHERE id=?', stay.fee_plan_id);
   const inv = db.get("SELECT * FROM invoices WHERE resident_id=? AND source='check_in'", p.id); const fees = JSON.parse(inv.lines).filter((l) => l.from);
   const days = Math.round((Date.parse(fees[0].to) - Date.parse(fees[0].from)) / 864e5) + 1; const want = fees.reduce((s, l) => s + Math.round(((l.amount + l.tax) * (days - 1)) / days), 0);
-  db.run("UPDATE fee_plans SET items=json_set(items,'$[0].amount',9999900) WHERE id=?", pl.id);
+  db.run("UPDATE fee_plans SET items=jsonb_set(items::jsonb,'{0,amount}','9999900')::text WHERE id=?", pl.id);
   assert.equal((await U.manager.get(`/stays/${stay.id}/settlement?exit_date=${today()}`)).unused, want); db.run('UPDATE fee_plans SET items=? WHERE id=?', pl.items, pl.id);
 });
 
@@ -415,5 +415,20 @@ test('residents can be found by their room and bed', async () => {
 });
 
 test('all scheduled jobs finish without errors and the books balance', async () => {
-  db.run("DELETE FROM outbox WHERE event='report_ready'"); await U.admin.post('/r/report_schedules', { report: 'occupancy', frequency: 'daily', format: 'pdf', emails: ['boss@demo.test'] }); for (const j of Object.keys(JOBS)) assert.equal(await runJob(j), null, j); assert.equal(db.val("SELECT COUNT(*) FROM outbox WHERE event='report_ready'"), 1); assert.equal(db.val("SELECT COUNT(*) FROM outbox WHERE status='failed'"), 0); checkBooks(); assert.deepEqual(db.all('PRAGMA foreign_key_check'), []);
+  db.run("DELETE FROM outbox WHERE event='report_ready'"); await U.admin.post('/r/report_schedules', { report: 'occupancy', frequency: 'daily', format: 'pdf', emails: ['boss@demo.test'] }); for (const j of Object.keys(JOBS)) assert.equal(await runJob(j), null, j); assert.equal(db.val("SELECT COUNT(*) FROM outbox WHERE event='report_ready'"), 1); assert.equal(db.val("SELECT COUNT(*) FROM outbox WHERE status='failed'"), 0); checkBooks(); assert.deepEqual(db.all("SELECT conname FROM pg_constraint WHERE contype='f' AND NOT convalidated"), []);
+});
+
+test('searches, list filters and every report with every option run on Postgres', async () => {
+  const f = { facility: S.boys }; const from = addDays(today(), -90); const to = today();
+  const beds = await U.admin.get('/occupancy/search', undefined, f); assert.ok(beds.length > 0 && beds.every((b) => 'price' in b && 'sharing' in b));
+  const one = beds[0]; const some = await U.admin.get(`/occupancy/search?type=${one.type}&ac=0&gender=male&max=99999999&sharing=${one.sharing}`, undefined, f);
+  assert.ok(some.every((b) => b.type === one.type && b.sharing === one.sharing));
+  assert.deepEqual(await U.admin.get('/occupancy/search?max=1', undefined, f), []);
+  for (const k of Object.keys(REPORTS)) await U.admin.get(`/reports/${k}?from=${from}&to=${to}&status=active&block=1`, undefined, f);
+  await U.admin.get(`/analytics?from=${from}&to=${to}`, undefined, f); await U.admin.get('/occupancy/summary', undefined, f); await U.admin.get('/occupancy/map', undefined, f);
+  await U.admin.get('/audit?q=SIGN&entity=users&entity_id=1');
+  assert.ok((await U.manager.get('/r/residents?q=test person', undefined, f)).total > 0, 'search ignores case');
+  await U.manager.get('/r/residents?q=5', undefined, f);
+  assert.ok((await U.admin.get(`/r/users?f_facility_ids=${S.boys}`)).total > 0, 'filter on a list of ids');
+  await U.admin.get('/r/report_schedules?f_emails=a@example.test');
 });

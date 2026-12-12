@@ -4,7 +4,7 @@ import PDFDocument from 'pdfkit';
 import { humanize, optionLabel, optionValue, validate } from '../../../shared/fields.js';
 import { resources } from './registry.js';
 import { create, options } from './engine.js';
-import { tx } from './db.js';
+import { savepoint, tx } from './db.js';
 import { AppError, bad, dateOf, fmtDate, fmtDateTime, today } from './util.js';
 
 const asNumber = new Set(['number', 'money', 'rating']);
@@ -143,7 +143,7 @@ export async function importRows(ctx, d, buffer) {
           for (const [k, x] of fields) { const i = heads[x.label.toLowerCase()]; if (!i) continue; const raw = row.getCell(i).value; if (raw == null || raw === '') continue; filled = true; input[k] = parseValue(x, raw, ctx, ctx.active); }
           if (!filled) continue;
           const pre = validate(Object.fromEntries(fields), input); if (Object.keys(pre.errors).length) throw bad(Object.values(pre.errors).join('; '));
-          create(ctx, d, input); count++;
+          savepoint(() => create(ctx, d, input)); count++; // a rejected row must not abort the others
         } catch (e) { if (!(e instanceof AppError)) throw e; errors.push({ row: n, message: e.fields ? Object.values(e.fields).join('; ') : e.message }); if (errors.length >= 100) break; }
       }
       if (errors.length) throw fail;

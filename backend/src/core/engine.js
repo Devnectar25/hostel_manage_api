@@ -2,7 +2,7 @@
 import { validate, optionLabel, optionValue, humanize } from '../../../shared/fields.js';
 import { resources, hydrate } from './registry.js';
 import { db, tx } from './db.js';
-import { IN, activity, audit, can, isClient, need } from './context.js';
+import { IN, IN_TEXT, activity, audit, can, isClient, need } from './context.js';
 import { AppError, bad, conflict, dateOf, fieldError, forbidden, notFound, nowIso, timeOf } from './util.js';
 
 const j = JSON.stringify;
@@ -15,7 +15,7 @@ export function scopeWhere(d, ctx, { active = false } = {}) {
   const add = (sql, ...v) => { w.push(`(${sql})`); p.push(...v); };
   if (d.scope === 'platform') {
     if (ctx.portal !== 'platform') add('t.id=?', ctx.vendorId);
-    return { sql: w.join(' AND ') || '1', params: p };
+    return { sql: w.join(' AND ') || 'TRUE', params: p };
   }
   add('t.vendor_id=?', ctx.vendorId ?? -1);
   const facs = j(active ? ctx.active : ctx.facilityIds);
@@ -90,9 +90,10 @@ function buildQuery(d, ctx, q, { active = true } = {}) {
     const builtIn = c === 'id' || (c === 'facility_id' && d.scope === 'facility');
     if (!builtIn && (!x || x.virtual || x.secret)) continue;
     const vals = String(v).split(',');
-    if (x && ['multi', 'refs', 'tags'].includes(x.type)) { w.push(`EXISTS (SELECT 1 FROM json_each(t.${c}) WHERE value ${IN})`); p.push(j(x.type === 'refs' ? vals.map(Number) : vals)); }
+    if (x && ['multi', 'refs', 'tags'].includes(x.type)) { w.push(`json_texts(t.${c}) && json_texts(?)`); p.push(j(vals)); }
     else if (x?.type === 'bool') { w.push(`COALESCE(t.${c},0)=?`); p.push(v === 'true' || v === '1' ? 1 : 0); }
-    else { w.push(`t.${c} ${IN}`); p.push(j(!x || ['ref', 'number', 'rating'].includes(x.type) ? vals.map(Number) : vals)); }
+    else if (!x || ['ref', 'number', 'rating', 'money'].includes(x.type)) { w.push(`t.${c} ${IN}`); p.push(j(vals.map(Number))); }
+    else { w.push(`t.${c} ${IN_TEXT}`); p.push(j(vals)); }
   }
   const df = d.dateField ?? 'created_at'; const isDate = d.fields[df]?.type === 'date';
   const bound = (v, end) => {
@@ -103,7 +104,7 @@ function buildQuery(d, ctx, q, { active = true } = {}) {
   if (q.to) { w.push(`t.${df}<=?`); p.push(bound(q.to, true)); }
   if (q.q) {
     const cols = [d.label, ...d.search.map((c) => (d.fields[c]?.type === 'ref' ? `(SELECT ${labelSql(d.fields[c].ref, 'r')} FROM ${resources[d.fields[c].ref].table} r WHERE r.id=t.${c})` : `t.${c}`))];
-    w.push(`(${cols.map((c) => `${c} LIKE ? ESCAPE '\\'`).join(' OR ')})`);
+    w.push(`(${cols.map((c) => `CAST(${c} AS TEXT) LIKE ? ESCAPE '\\'`).join(' OR ')})`);
     p.push(...cols.map(() => `%${String(q.q).slice(0, 100).replace(/[\\%_]/g, '\\$&')}%`));
   }
   let order = d.sort;
@@ -185,8 +186,8 @@ function resolveFacility(ctx, fields, optional, input, data) {
 }
 export function translate(e, d) {
   if (e instanceof AppError) return e;
-  if (/UNIQUE constraint/.test(e.message)) return conflict(d?.duplicate ?? 'This record already exists');
-  if (/FOREIGN KEY constraint/.test(e.message)) return conflict('This record is used elsewhere, so it cannot be deleted. Deactivate it instead.');
+  if (e.code === '23505') return conflict(d?.duplicate ?? 'This record already exists');
+  if (e.code === '23503') return conflict('This record is used elsewhere, so it cannot be deleted. Deactivate it instead.');
   return e;
 }
 const formFields = (d, ctx, mode) => {

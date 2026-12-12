@@ -72,7 +72,7 @@ export function raiseFine(ctx, { residentId, category, amount, reason, caseId = 
 }
 
 /* ---------- laundry (FR-LDR) ---------- */
-const wide = { view: true, where: () => ['1'] };
+const wide = { view: true, where: () => ['TRUE'] };
 resource('laundry_rates', { title: 'Laundry rate', plural: 'Laundry rates', module: 'laundry', label: "t.item||' (₹'||(t.rate/100)||'/'||t.unit||')'", sort: 't.item', unique: ['facility_id, item'], duplicate: 'This item already has a rate', portal: { resident: wide }, fields: { item: f.text('Item', { required: true, list: true }), unit: f.select('Charged per', ['piece', 'kg'], { required: true, default: 'piece', list: true }), rate: f.money('Rate', { required: true, min: 1, list: true }) } });
 resource('laundry_plans', {
   title: 'Laundry plan', plural: 'Laundry plans', module: 'laundry', label: "t.name||' (₹'||(t.price/100)||'/month)'", sort: 't.name', portal: { resident: wide },

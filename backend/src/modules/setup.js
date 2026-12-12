@@ -24,7 +24,7 @@ function copyLists(ctx, names, from, to) {
       const data = hydrate(resources[name], Object.fromEntries(keys.map((k) => [k, row[k]])));
       // A rule can only name staff who work in the new facility.
       if (data.assignee && !JSON.parse(db.val('SELECT facility_ids FROM users WHERE id=?', data.assignee) || '[]').includes(to)) data.assignee = null;
-      const old = db.val(`SELECT id FROM ${name} WHERE facility_id=? AND ${by.map((k) => `${k} IS ?`).join(' AND ')}`, to, ...by.map((k) => row[k]));
+      const old = db.val(`SELECT id FROM ${name} WHERE facility_id=? AND ${by.map((k) => `${k} IS NOT DISTINCT FROM ?`).join(' AND ')}`, to, ...by.map((k) => row[k]));
       if (old && !replace) continue;
       if (old) change(ctx, name, old, data, 'copy settings'); else insert(ctx, name, { ...data, facility_id: to }); n++;
     }
@@ -179,7 +179,7 @@ resource('roles', {
 
 resource('users', {
   title: 'Staff user', plural: 'Staff users', scope: 'vendor', vendorOptional: true, module: 'users', label: 't.name', search: ['email', 'phone'], sort: 't.name',
-  staffWhere: (ctx) => (ctx.owner ? ["t.portal='staff'"] : ["t.portal='staff' AND EXISTS (SELECT 1 FROM json_each(t.facility_ids) WHERE value IN (SELECT value FROM json_each(?)))", JSON.stringify(ctx.facilityIds)]),
+  staffWhere: (ctx) => (ctx.owner ? ["t.portal='staff'"] : ["t.portal='staff' AND json_ids(t.facility_ids) && json_ids(?)", JSON.stringify(ctx.facilityIds)]),
   optionsWhere: "t.status='active'", duplicate: 'This email already has an account',
   fields: {
     name: f.text('Full name', { required: true, list: true }), email: f.email('Login email', { required: true, list: true }), phone: f.phone('Mobile', { required: true, list: true }),

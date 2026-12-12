@@ -26,7 +26,7 @@ resource('fee_plans', {
     items: { ...feeItems('Fee components per billing period'), required: true }, bundle: f.bool('Show as one line on invoices'),
     deposit: f.money('Security deposit', { default: 0, list: true }), one_time: feeItems('One-time charges at check-in'), status: f.select('Status', ['active', 'inactive'], { default: 'active', list: true, filter: true }),
   },
-  computed: { total: { label: 'Fee per period', type: 'money', list: true, sql: "SELECT SUM(json_extract(value,'$.amount')) FROM json_each(t.items)" } },
+  computed: { total: { label: 'Fee per period', type: 'money', list: true, sql: "SELECT SUM((value->>'amount')::numeric) FROM jsonb_array_elements(t.items::jsonb)" } },
 });
 resource('fee_revisions', {
   title: 'Fee revision', plural: 'Fee revisions', module: 'fees', label: "'Revision #'||t.id", locked: (r) => r.status !== 'scheduled',
@@ -98,7 +98,7 @@ function collectLines(ctx, a, date, until) {
     a.billed_until = to; db.update('allotments', a.id, { billed_until: to });
   }
   const month = date.slice(0, 7);
-  const once = (kind, ref) => db.run('INSERT OR IGNORE INTO billed_months VALUES (?,?,?,?)', a.resident_id, kind, ref, month).changes > 0;
+  const once = (kind, ref) => db.run('INSERT INTO billed_months VALUES (?,?,?,?) ON CONFLICT DO NOTHING', a.resident_id, kind, ref, month).changes > 0;
   for (const x of db.all("SELECT * FROM addons WHERE resident_id=? AND status='active' AND from_date<=? AND (to_date IS NULL OR to_date>=?)", a.resident_id, date, `${month}-01`)) if (once('addon', x.id)) lines.push({ head_id: x.head_id, amount: x.amount, description: `${x.description} (${month})` });
   const el = getSettings(ctx.vendorId, a.facility_id, 'electricity');
   if (el.method === 'fixed' && once('electricity', 0)) lines.push({ head: 'electricity', amount: el.fixed_amount, description: `Electricity (${month})` });
@@ -129,7 +129,7 @@ function syncAccounts(ctx, r) {
   if (r.guardian_phone) p ??= db.insert('users', { ...base, portal: 'parent', name: r.guardian_name || `Parent of ${r.name}`, phone: r.guardian_phone, email: r.guardian_email });
   // A parent whose number was changed or removed loses access at once.
   for (const old of db.all('SELECT user_id id FROM guardians WHERE resident_id=? AND user_id<>?', r.id, p ?? 0)) { db.run('DELETE FROM guardians WHERE resident_id=? AND user_id=?', r.id, old.id); endUserSessions(old.id); }
-  if (p) db.run('INSERT OR IGNORE INTO guardians VALUES (?,?)', p, r.id);
+  if (p) db.run('INSERT INTO guardians VALUES (?,?) ON CONFLICT DO NOTHING', p, r.id);
 }
 
 resource('enquiries', {

@@ -37,7 +37,7 @@ export const tellStaff = (ctx, facilityId, module, action, level, event, data, l
 export function nextNumber(ctx, facilityId, kind) {
   const prefix = db.val('SELECT invoice_prefix FROM facilities WHERE id=?', facilityId); const [y, m] = today().split('-').map(Number);
   const fy = m >= 4 ? `${y % 100}${(y + 1) % 100}` : `${(y - 1) % 100}${y % 100}`; const key = `${facilityId}:${kind}:${fy}`;
-  db.run('INSERT INTO sequences (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value=value+1', key);
+  db.run('INSERT INTO sequences (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value=sequences.value+1', key);
   return `${prefix}/${kind}/${fy}/${String(db.val('SELECT value FROM sequences WHERE key=?', key)).padStart(5, '0')}`;
 }
 export function post(ctx, residentId, facilityId, entry) {
@@ -74,7 +74,7 @@ function refreshInvoice(id) {
   const due = i.total - i.credited - i.paid;
   db.update('invoices', id, { paid: i.paid, status: due <= 0 ? (i.paid || !i.credited ? 'paid' : 'credited') : i.paid ? 'partial' : 'unpaid', updated_at: nowIso() });
 }
-export const dueSql = 'MAX(t.total - COALESCE(t.credited,0) - COALESCE(t.paid,0), 0)';
+export const dueSql = 'GREATEST(t.total - COALESCE(t.credited,0) - COALESCE(t.paid,0), 0)';
 const openInvoices = (residentId, only) => db.all(`SELECT t.id, ${dueSql} due FROM invoices t WHERE resident_id=? AND status IN ('unpaid','partial') ORDER BY due_date, id`, residentId).filter((i) => i.due > 0 && (!only?.length || only.includes(i.id)));
 function allocate(paymentId, amount, invoices) {
   let left = amount;
@@ -346,7 +346,7 @@ export function runReminders(ctx, facilityId) {
   const days = getSettings(ctx.vendorId, facilityId, 'billing').reminder_days.map(Number);
   for (const i of db.all(`SELECT t.*, ${dueSql} due FROM invoices t WHERE facility_id=? AND resident_id IS NOT NULL AND status IN ('unpaid','partial') AND due_date BETWEEN ? AND ?`, facilityId, addDays(today(), -Math.max(0, ...days)), addDays(today(), -Math.min(0, ...days)))) {
     const off = daysBetween(i.due_date, today());
-    if (i.due > 0 && days.includes(off) && db.run('INSERT OR IGNORE INTO reminders_sent VALUES (?,?)', i.id, off).changes) tell(ctx, i.resident_id, 'payment_due', { amount: rupees(i.due), number: i.number, due_date: fmtDate(i.due_date) }, { parents: true, link: '/pay' });
+    if (i.due > 0 && days.includes(off) && db.run('INSERT INTO reminders_sent VALUES (?,?) ON CONFLICT DO NOTHING', i.id, off).changes) tell(ctx, i.resident_id, 'payment_due', { amount: rupees(i.due), number: i.number, due_date: fmtDate(i.due_date) }, { parents: true, link: '/pay' });
   }
 }
 export function runLateFees(ctx, facilityId) {

@@ -18,7 +18,7 @@ const mins = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m
 const hhmm = (n) => `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
 
 /* ---------- amenities (FR-AMN) ---------- */
-const facilityWide = { view: true, where: () => ['1'] };
+const facilityWide = { view: true, where: () => ['TRUE'] };
 resource('amenities', {
   title: 'Amenity', plural: 'Amenities', module: 'amenities', label: 't.name', sort: 't.name', portal: { resident: facilityWide },
   fields: {
@@ -225,7 +225,7 @@ resource('guest_rooms', {
   fields: { name: f.text('Room name', { required: true, list: true }), type: f.select('Type', ['standard', 'deluxe', 'family'], { required: true, list: true, filter: true }), capacity: f.number('Guests allowed', { required: true, min: 1, max: 10, integer: true, default: 2, list: true }), tariff: f.money('Tariff per night', { required: true, min: 100, list: true }), status: f.select('Status', ['active', 'inactive'], { default: 'active', list: true, filter: true }) },
 });
 /** Guests who stay past their booked date keep the room until they check out. */
-export const guestRoomFree = (roomId, from, to, except = 0) => !db.get("SELECT 1 x FROM guest_bookings WHERE guest_room_id=? AND id<>? AND status IN ('requested','confirmed','checked_in') AND from_date<? AND CASE WHEN status='checked_in' THEN MAX(to_date, ?) ELSE to_date END>?", roomId, except, to, addDays(today(), 1), from);
+export const guestRoomFree = (roomId, from, to, except = 0) => !db.get("SELECT 1 x FROM guest_bookings WHERE guest_room_id=? AND id<>? AND status IN ('requested','confirmed','checked_in') AND from_date<? AND CASE WHEN status='checked_in' THEN GREATEST(to_date, ?) ELSE to_date END>?", roomId, except, to, addDays(today(), 1), from);
 const tellG = (ctx, b, status, code = '') => tell(ctx, b.resident_id, 'guest_booking', { from: fmtDate(b.from_date), to: fmtDate(b.to_date), status, code }, { parents: true, link: '/guesthouse' });
 resource('guest_bookings', {
   title: 'Guest booking', plural: 'Guest bookings', module: 'guesthouse', label: "'Guest booking #'||t.id", search: ['resident_id'], dateField: 'from_date', no: ['edit', 'delete'], present: codeFor('guest_bookings', 'GH-'),
@@ -322,7 +322,7 @@ const KINDS = { LV: ['leaves', 'leave'], VS: ['visitors', 'visitors'], GH: ['gue
 /** What the public pass page shows for a visitor or guest house code. Null if the pass is unknown or used up. */
 export function publicPass(raw) {
   const [, prefix, value] = /^(VS|GH)-([A-Z0-9]{6,20})$/.exec(String(raw)) ?? []; if (!prefix) return null;
-  const row = prefix === 'VS' ? db.get("SELECT name, visit_date day, from_time||' to '||to_time hours, facility_id FROM visitors WHERE code=? AND status IN ('expected','inside')", value) : db.get("SELECT json_extract(guests,'$[0].name') name, from_date day, to_date until, facility_id FROM guest_bookings WHERE code=? AND status IN ('confirmed','checked_in')", value);
+  const row = prefix === 'VS' ? db.get("SELECT name, visit_date AS day, from_time||' to '||to_time AS hours, facility_id FROM visitors WHERE code=? AND status IN ('expected','inside')", value) : db.get("SELECT guests::jsonb->0->>'name' AS name, from_date AS day, to_date AS until, facility_id FROM guest_bookings WHERE code=? AND status IN ('confirmed','checked_in')", value);
   return row && { title: prefix === 'VS' ? 'Visitor pass' : 'Guest house pass', name: row.name, when: row.until ? `${fmtDate(row.day)} to ${fmtDate(row.until)}` : `${fmtDate(row.day)}, ${row.hours}`, ...db.get('SELECT name facility, address, city, contact_phone phone FROM facilities WHERE id=?', row.facility_id) };
 }
 /** Looks up a scanned pass. Returns the matching resource, record id and a summary for the guard. */

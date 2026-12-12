@@ -3,7 +3,10 @@ import { AppError, forbidden, nowIso } from './util.js';
 
 const parse = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
 const ids = (rows) => rows.map((r) => r.id);
-export const IN = 'IN (SELECT value FROM json_each(?))';
+/** Matches a column against a JSON list of ids passed as one parameter. */
+export const IN = '= ANY(json_ids(?))';
+/** The same for a list of text values. */
+export const IN_TEXT = '= ANY(json_texts(?))';
 
 /** Who is asking and which data they may touch. Every query is filtered through this object. */
 export function buildContext(user, { facility, ip, vendorOverride } = {}) {

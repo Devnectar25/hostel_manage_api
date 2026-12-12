@@ -108,7 +108,7 @@ export function settingsView(vendorId, facilityId) {
     overridden: Boolean(facilityId && db.get('SELECT 1 x FROM settings WHERE vendor_id=? AND facility_id=? AND key=?', vendorId, facilityId, g)),
   }]));
 }
-export const clearSettings = (vendorId, facilityId, group) => db.run('DELETE FROM settings WHERE vendor_id=? AND facility_id IS ? AND key=?', vendorId, facilityId ?? null, group);
+export const clearSettings = (vendorId, facilityId, group) => db.run('DELETE FROM settings WHERE vendor_id=? AND facility_id IS NOT DISTINCT FROM ? AND key=?', vendorId, facilityId ?? null, group);
 export function saveSettings(vendorId, facilityId, group, input) {
   if (!Object.hasOwn(SETTINGS, group)) throw bad('Unknown settings group');
   const { data, errors } = validate(SETTINGS[group].fields, input, { partial: true });
@@ -120,5 +120,5 @@ export function saveSettings(vendorId, facilityId, group, input) {
 export function copySettings(vendorId, from, to) {
   for (const g of Object.keys(SETTINGS)) saveSettings(vendorId, to, g, getSettings(vendorId, from, g));
   db.run('DELETE FROM notification_rules WHERE vendor_id=? AND facility_id=?', vendorId, to);
-  db.run('INSERT INTO notification_rules (vendor_id, facility_id, event, channels, title, body) SELECT vendor_id, ?, event, channels, title, body FROM notification_rules WHERE vendor_id=? AND facility_id=?', to, vendorId, from);
+  db.run('INSERT INTO notification_rules (vendor_id, facility_id, event, channels, title, body) SELECT vendor_id, CAST(? AS BIGINT), event, channels, title, body FROM notification_rules WHERE vendor_id=? AND facility_id=?', to, vendorId, from);
 }
