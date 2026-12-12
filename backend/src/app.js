@@ -27,6 +27,12 @@ import { waitUntil } from '@vercel/functions';
 import { tick, tickSoon } from './jobs.js';
 
 syncSchema(SYSTEM_SQL + EXTRA_SQL);
+// A new database has no one who can sign in: create the platform owner from OWNER_EMAIL and OWNER_PASSWORD.
+if (process.env.OWNER_EMAIL && process.env.OWNER_PASSWORD && !db.val('SELECT COUNT(*) FROM users')) {
+  const now = nowIso();
+  db.insert('users', { name: 'Platform Owner', email: process.env.OWNER_EMAIL.trim().toLowerCase(), password_hash: auth.checkNewPassword(process.env.OWNER_PASSWORD), portal: 'platform', status: 'active', vendor_id: null, created_at: now, updated_at: now });
+  console.log(`Created the platform owner ${process.env.OWNER_EMAIL}`);
+}
 
 export const app = express();
 app.disable('x-powered-by');
@@ -342,3 +348,5 @@ app.use((err, req, res, next) => {
   console.error(`${req.method} ${req.path}`, err);
   return res.status(500).json({ error: 'Something went wrong. Please try again.' });
 });
+// Vercel starts the app from this file and needs it as the default export.
+export default app;
