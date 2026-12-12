@@ -20,7 +20,9 @@ export const config = {
   databaseUrl: env.DATABASE_URL || null,
   publicUrl: (env.PUBLIC_URL || `http://localhost:${env.PORT || 4000}`).replace(/\/+$/, ''),
   secret: env.APP_SECRET || 'local-development-secret-not-for-production',
-  showOtp: !production && env.DEV_SHOW_OTP !== 'false',
+  // Codes are shown on screen in development, or anywhere SHOW_OTP_ON_SCREEN=true (a demo with no SMS service).
+  // Anyone who knows a phone number can then sign in as that person: never turn it on for real use.
+  showOtp: env.SHOW_OTP_ON_SCREEN === 'true' || (!production && env.DEV_SHOW_OTP !== 'false'),
   inMemory: env.DB_MEMORY === '1',
   timeZone: process.env.TZ,
 };
