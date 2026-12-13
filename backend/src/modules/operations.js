@@ -257,7 +257,7 @@ resource('gate_logs', {
   title: 'Gate entry', plural: 'Gate in/out log', module: 'attendance', label: "'Gate log #'||t.id", search: ['resident_id'], dateField: 'at', no: ['edit', 'delete'], portal: own,
   fields: {
     resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true }), direction: f.select('Direction', ['in', 'out'], { required: true, list: true, filter: true }),
-    at: f.datetime('Time', { form: false, list: true }), method: f.select('Method', ['manual', 'qr', 'pass', 'device'], { form: false, list: true, filter: true }),
+    at: f.datetime('Time', { form: false, list: true }), method: f.select('Method', ['manual', 'qr', 'pass', 'device', 'face'], { form: false, list: true, filter: true }),
   },
   hooks: { before: () => ({ at: nowIso(), method: 'manual' }) },
 });

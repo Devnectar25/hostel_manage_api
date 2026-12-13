@@ -64,6 +64,7 @@ after(() => { clock.set(null); server.close(); });
 test('sign-in rules: wrong password, OTP limits, 2FA, sessions and CSRF header', async () => {
   await client().fails('POST', '/auth/login', 401, { email: DEMO.admin, password: 'nope' }); await client().fails('GET', '/me', 401);
   const c = client(); await c.post('/auth/otp/request', { phone: '9100000003' }); for (let i = 0; i < 5; i++) await c.fails('POST', '/auth/otp/verify', 400, { phone: '9100000003', code: '000000' }); await c.fails('POST', '/auth/otp/verify', 429, { phone: '9100000003', code: '000000' });
+  assert.match((await c.fails('POST', '/auth/otp/request', 400, { phone: '9999999998' })).fields.phone, /No account uses this number/);
   for (let i = 0; i < 5; i++) await c.call('POST', '/auth/otp/request', { phone: '9999999999' }); await c.fails('POST', '/auth/otp/request', 429, { phone: '9999999999' });
   const m = await byPassword(DEMO.mess); const { secret } = await m.post('/me/2fa/setup', {}); await m.fails('POST', '/me/2fa', 400, { on: true, code: '123' }); await m.post('/me/2fa', { on: true, code: totp(secret) });
   const n = client(); const step = await n.post('/auth/login', { email: DEMO.mess, password: DEMO.password }); assert.ok(step.need_code); await n.fails('GET', '/me', 401); await n.post('/auth/2fa', { ticket: step.ticket, code: totp(secret) }); assert.equal((await n.get('/me')).role, 'Mess Staff'); await n.post('/me/2fa', { on: false, code: totp(secret) });

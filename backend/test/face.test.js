@@ -212,6 +212,31 @@ test('two check-ins sent at once with one verification mark attendance once', as
   assert.equal(db.val('SELECT COUNT(*) FROM attendance WHERE roll_call_id=? AND resident_id=?', call.id, S.first[1]), 1);
 });
 
+test('the resident checks out and back in at the gate with their face, from inside the hostel only', async () => {
+  await U.admin.ok('PUT', `/settings/general?scope=${S.boys}`, { gate_open: '00:00', gate_close: '23:59' });
+  const before = (await U.a.ok('GET', '/my/home')).gate; assert.equal(before.inside, true);
+  await U.a.fails('POST', '/gate/self', 400, HERE); // no verification
+  const ch = await challenge(U.a); const v = await U.a.ok('POST', '/face/verify', { challenge_id: ch.id, frames: framesFor(ch, 'person-a.jpg') });
+  await U.a.fails('POST', '/gate/self', 400, { lat: 13.5, lng: 77.6245, verification_id: v.verification_id }); // far from the hostel
+  await U.a.fails('POST', '/gate/self', 400, { ...HERE, direction: 'in', verification_id: v.verification_id }); // already inside
+  await U.b.fails('POST', '/gate/self', 400, { ...HERE, verification_id: v.verification_id }); // not theirs
+  const out = await U.a.ok('POST', '/gate/self', { ...HERE, direction: 'out', verification_id: v.verification_id }); assert.equal(out.direction, 'out');
+  await U.a.fails('POST', '/gate/self', 400, { ...HERE, verification_id: v.verification_id }); // used up
+  const mid = (await U.a.ok('GET', '/my/home')).gate; assert.equal(mid.inside, false); assert.ok(mid.since);
+  const ch2 = await challenge(U.a); const v2 = await U.a.ok('POST', '/face/verify', { challenge_id: ch2.id, frames: framesFor(ch2, 'person-a.jpg') });
+  assert.equal((await U.a.ok('POST', '/gate/self', { ...HERE, verification_id: v2.verification_id })).direction, 'in');
+  assert.equal((await U.a.ok('GET', '/my/home')).gate.inside, true);
+  assert.deepEqual(db.all("SELECT direction, method FROM gate_logs WHERE resident_id=? AND method='face' ORDER BY id", S.first[0]).map((g) => g.direction), ['out', 'in']);
+  await U.warden.fails('POST', '/gate/self', 403, HERE); await U.parent.fails('POST', '/gate/self', 403, HERE);
+});
+
+test('the change version moves when something is saved, so open screens reload', async () => {
+  const a = (await U.warden.ok('GET', '/changes')).v; const ra = (await U.a.ok('GET', '/changes')).v;
+  assert.equal((await U.warden.ok('GET', '/changes')).v, a, 'stays the same while nothing changes');
+  await U.warden.ok('POST', '/r/roll_calls', { name: 'Version test', time: '00:00' }, { facility: S.boys });
+  assert.notEqual((await U.warden.ok('GET', '/changes')).v, a); assert.notEqual((await U.a.ok('GET', '/changes')).v, ra);
+});
+
 test('another person, a skipped action and an expired check are refused and logged', async () => {
   const before = db.val("SELECT COUNT(*) FROM face_logs WHERE resident_id=? AND action='verify' AND status='rejected'", S.first[0]);
   const ch = await challenge(U.a);
