@@ -87,9 +87,11 @@ api.post('/auth/otp/request', (req, res) => {
   const phone = String(req.body.phone ?? '').replace(/\D/g, '').slice(-10);
   if (!/^[6-9]\d{9}$/.test(phone)) throw fieldError('phone', 'Enter a 10-digit mobile number');
   auth.rateLimit(`otp:${phone}`, 5, 15); auth.rateLimit(`otp-ip:${ip(req)}`, 60, 15);
-  // The reply is the same whether or not the number is registered.
-  const code = auth.otpAccounts(phone).length ? tx(() => auth.issueOtp(phone, 'login')) : null;
-  res.json({ ok: true, ...(config.showOtp && code ? { dev_code: code } : {}) });
+  // Say at once when no account uses the number, so nobody waits for a code that will never come.
+  // The rate limits above keep this from being used to test many numbers.
+  if (!auth.otpAccounts(phone).length) throw fieldError('phone', 'No account uses this number. Check it, or ask your hostel office to add you.');
+  const code = tx(() => auth.issueOtp(phone, 'login'));
+  res.json({ ok: true, ...(config.showOtp ? { dev_code: code } : {}) });
 });
 api.post('/auth/otp/verify', (req, res) => {
   const phone = String(req.body.phone ?? '').replace(/\D/g, '').slice(-10); auth.checkOtp(phone, 'login', req.body.code);
@@ -280,10 +282,26 @@ api.post('/attendance/mark', staffOnly, (req, res) => {
   tx(() => { for (const m of marks) { if (!['present', 'late', 'absent', 'on_leave'].includes(m.status)) throw bad('Choose a valid status'); const r = engine.find(req.ctx, resources.residents, m.resident_id); if (r.facility_id !== call.facility_id) throw forbidden(); mark(req.ctx, call, r.id, m.status, 'manual'); } }); res.json({ ok: true, message: `Saved ${marks.length} residents` });
 });
 api.post('/attendance/scan', staffOnly, (req, res) => { need(req.ctx, 'attendance', 'edit'); const call = openCall(req.ctx, req.body.roll_call_id); modeOn(req.ctx, call.facility_id, 'qr', 'QR attendance is turned off for this facility'); const id = readResidentQr(String(req.body.code ?? '').trim()); if (!id) throw bad('This is not a resident QR code'); const r = engine.find(req.ctx, resources.residents, id); if (r.facility_id !== call.facility_id) throw bad(`${r.name} stays in another facility`); const status = tx(() => mark(req.ctx, call, id, 'present', 'qr')); res.json({ message: `${r.name} marked ${status}`, status, resident_id: id }); });
+/** How far the resident's phone is from their hostel, in metres. Throws when it is unknown or outside the geofence. */
+function nearHostel(r, s, body, doing) {
+  const lat = Number(body.lat); const lng = Number(body.lng); if (body.lat == null || !Number.isFinite(lat) || !Number.isFinite(lng)) throw bad(`Allow location access to ${doing}`);
+  const fa = db.get('SELECT latitude, longitude FROM facilities WHERE id=?', r.facility_id); if (fa.latitude == null || fa.longitude == null) throw bad('Your hostel has not set its location yet. Ask the warden or guard to record you.');
+  const m = distance({ lat, lng }, { lat: fa.latitude, lng: fa.longitude }); if (m > s.geofence_m) throw bad(`You are ${m} m away. Do this at the hostel (within ${s.geofence_m} m).`); return m;
+}
+/** Where the resident is by the gate record: their last entry, and whether they are inside. */
+const gateState = (residentId) => { const g = db.get('SELECT direction, at FROM gate_logs WHERE resident_id=? ORDER BY id DESC LIMIT 1', residentId); return { inside: g?.direction !== 'out', since: g?.at ?? null }; };
+/** The resident checks themselves in or out at the gate after a server-side face check, from inside the geofence. */
+api.post('/gate/self', clientOnly, (req, res) => {
+  if (req.ctx.portal !== 'resident') throw forbidden(); const r = residentInfo(req.ctx.user.resident_id); const s = getSettings(req.ctx.vendorId, r.facility_id, 'attendance');
+  if (!s.face_check) throw bad('Face check-in is not turned on for your hostel'); if (!['active', 'notice'].includes(r.status)) throw bad('Only checked-in residents can do this');
+  const next = gateState(r.id).inside ? 'out' : 'in'; if (req.body.direction && req.body.direction !== next) throw bad(next === 'in' ? 'You are already checked out. Check in instead.' : 'You are already checked in. Check out instead.');
+  nearHostel(r, s, req.body, next === 'in' ? 'check in' : 'check out');
+  const out = tx(() => { useVerification(req.ctx, r.id, req.body.verification_id, null); return logResident(req.ctx, r.id, next, 'face'); });
+  res.json({ ...out, direction: next, message: next === 'in' ? (out.late ? 'Checked in after gate closing. The warden has been told.' : 'Welcome back. You are checked in.') : out.message.includes('leave') ? 'Checked out on your approved leave' : 'You are checked out. Stay safe.' });
+});
 api.post('/attendance/check-in', clientOnly, (req, res) => {
   if (req.ctx.portal !== 'resident') throw forbidden(); const r = residentInfo(req.ctx.user.resident_id); const s = getSettings(req.ctx.vendorId, r.facility_id, 'attendance'); if (!s.modes.includes('app')) throw bad('App check-in is turned off for your hostel');
-  if (!['active', 'notice'].includes(r.status)) throw bad('Only checked-in residents can do this'); const call = db.get("SELECT * FROM roll_calls WHERE facility_id=? AND status='open' ORDER BY id DESC LIMIT 1", r.facility_id); if (!call) throw bad('No roll call is open right now'); const lat = Number(req.body.lat); const lng = Number(req.body.lng); if (req.body.lat == null || !Number.isFinite(lat) || !Number.isFinite(lng)) throw bad('Allow location access to check in');
-  const fa = db.get('SELECT latitude, longitude FROM facilities WHERE id=?', r.facility_id); if (fa.latitude == null || fa.longitude == null) throw bad('Your hostel has not set its location yet. Ask the warden to mark you present.'); const m = distance({ lat, lng }, { lat: fa.latitude, lng: fa.longitude }); if (m > s.geofence_m) throw bad(`You are ${m} m away. Check in from inside the hostel (within ${s.geofence_m} m).`);
+  if (!['active', 'notice'].includes(r.status)) throw bad('Only checked-in residents can do this'); const call = db.get("SELECT * FROM roll_calls WHERE facility_id=? AND status='open' ORDER BY id DESC LIMIT 1", r.facility_id); if (!call) throw bad('No roll call is open right now'); const m = nearHostel(r, s, req.body, 'check in');
   // With face check on, the server must have verified the resident's face moments ago; that replaces the selfie.
   if (s.face_check) { const status = tx(() => { useVerification(req.ctx, r.id, req.body.verification_id, call.id); return mark(req.ctx, call, r.id, 'present', 'face', { distance: m }); }); return res.json({ message: `Face verified. You are marked ${status}`, status }); }
   if (s.selfie && !db.get('SELECT 1 x FROM files WHERE id=? AND uploaded_by=?', String(req.body.selfie ?? ''), req.ctx.user.id)) throw bad('Take a selfie to check in'); const status = tx(() => mark(req.ctx, call, r.id, 'present', 'app', { selfie: req.body.selfie ?? null, distance: m })); res.json({ message: `You are marked ${status}`, status });
@@ -320,11 +338,25 @@ api.post('/gate/sync', staffOnly, (req, res) => {
   res.json({ results: out });
 });
 
+/* ---------- live updates ---------- */
+/**
+ * A short version string that changes whenever something this person can see may have changed: the newest audit entry
+ * in their facilities, and their newest notification. Screens poll it every few seconds and reload only when it moves.
+ */
+api.get('/changes', (req, res) => {
+  const c = req.ctx; const ids = JSON.stringify(c.facilityIds ?? []);
+  const at = c.vendorId ? db.val(`SELECT MAX(at) FROM audit_log WHERE vendor_id=? AND (facility_id IS NULL OR facility_id ${IN})`, c.vendorId, ids) : db.val('SELECT MAX(at) FROM audit_log');
+  const note = db.val('SELECT MAX(id) FROM notifications WHERE user_id=?', c.user.id);
+  // The platform team can rename or rebrand a vendor; that is audited without the vendor's id, so watch the vendor row too.
+  const brand = c.vendorId ? db.val('SELECT updated_at FROM vendors WHERE id=?', c.vendorId) : null;
+  res.set('Cache-Control', 'no-store').json({ v: `${at ?? ''}|${note ?? 0}|${brand ?? ''}` });
+});
+
 /* ---------- resident and parent portal ---------- */
 const own = (req) => { const id = Number(req.query.resident_id ?? req.body?.resident_id) || req.ctx.residentIds[0]; if (!req.ctx.residentIds.includes(id)) throw forbidden(); return residentInfo(id); };
 api.get('/my/home', clientOnly, (req, res) => {
   const r = own(req); const stay = db.get("SELECT id, start_date, expected_exit, agreement_at, notice_date FROM allotments WHERE resident_id=? AND status='active'", r.id); const next = db.get("SELECT date, due_date, number FROM invoices WHERE resident_id=? AND status IN ('unpaid','partial') ORDER BY due_date LIMIT 1", r.id); const call = db.get("SELECT c.id, c.name, a.status FROM roll_calls c LEFT JOIN attendance a ON a.roll_call_id=c.id AND a.resident_id=? WHERE c.facility_id=? AND c.status='open' ORDER BY c.id DESC LIMIT 1", r.id, r.facility_id); const s = getSettings(req.ctx.vendorId, r.facility_id, 'attendance');
-  res.json({ resident: r, facility: db.get('SELECT id, name, contact_phone, address, city FROM facilities WHERE id=?', r.facility_id), balance: balanceOf(r.id), advance: advanceOf(r.id), next_due: next ?? null, stay: stay ?? null, roll_call: call ?? null, checkin: { app: s.modes.includes('app'), selfie: s.selfie, face: Boolean(s.face_check), face_registered: Boolean(faceProfileOf(r.id)) }, qr: req.ctx.portal === 'resident' ? residentQr(r.id) : null, rules: getSettings(req.ctx.vendorId, r.facility_id, 'general').rules_text, surveys: req.ctx.portal === 'resident' ? mySurveys(req.ctx).length : 0, menu: menuFor(req.ctx.vendorId, r.facility_id, today()),
+  res.json({ resident: r, facility: db.get('SELECT id, name, contact_phone, address, city FROM facilities WHERE id=?', r.facility_id), balance: balanceOf(r.id), advance: advanceOf(r.id), next_due: next ?? null, stay: stay ?? null, roll_call: call ?? null, checkin: { app: s.modes.includes('app'), selfie: s.selfie, face: Boolean(s.face_check), face_registered: Boolean(faceProfileOf(r.id)) }, gate: ['active', 'notice'].includes(r.status) ? gateState(r.id) : null, qr: req.ctx.portal === 'resident' ? residentQr(r.id) : null, rules: getSettings(req.ctx.vendorId, r.facility_id, 'general').rules_text, surveys: req.ctx.portal === 'resident' ? mySurveys(req.ctx).length : 0, menu: menuFor(req.ctx.vendorId, r.facility_id, today()),
     counts: { parcels: db.val("SELECT COUNT(*) FROM parcels WHERE resident_id=? AND status='waiting'", r.id), visitors: db.val("SELECT COUNT(*) FROM visitors WHERE resident_id=? AND status='waiting'", r.id), complaints: db.val("SELECT COUNT(*) FROM complaints WHERE resident_id=? AND status NOT IN ('closed','merged')", r.id), leaves: db.val("SELECT COUNT(*) FROM leaves WHERE resident_id=? AND status='pending_parent'", r.id), notices: db.val('SELECT COUNT(*) FROM notice_receipts WHERE user_id=? AND read_at IS NULL', req.ctx.user.id) } });
 });
 api.post('/my/rules-otp', clientOnly, (req, res) => { auth.rateLimit(`rules:${req.ctx.user.id}`, 5, 15); const code = tx(() => requestRulesOtp(req.ctx, Number(req.body.stay_id))); res.json({ ok: true, ...(config.showOtp ? { dev_code: code } : {}) }); });
