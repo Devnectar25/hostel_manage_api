@@ -29,6 +29,8 @@ import { router as faceRoutes, useVerification } from './face/routes.js';
 import { profileOf as faceProfileOf } from './face/store.js';
 
 syncSchema(SYSTEM_SQL + EXTRA_SQL);
+// The default brand colour changed: vendors still on the old default (never customised) move to the new one.
+db.run("UPDATE vendors SET brand_color='#34b3ea' WHERE brand_color IS NULL OR lower(brand_color)='#1557c7'");
 // A new database has no one who can sign in: create the platform owner from OWNER_EMAIL and OWNER_PASSWORD.
 if (process.env.OWNER_EMAIL && process.env.OWNER_PASSWORD && !db.val('SELECT COUNT(*) FROM users')) {
   const now = nowIso();

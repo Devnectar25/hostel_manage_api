@@ -39,7 +39,7 @@ resource('vendors', {
   fields: {
     name: f.text('Business name', { required: true, list: true }), legal_name: f.text('Legal name'), contact_name: f.text('Contact person', { required: true, list: true }),
     email: f.email('Email', { required: true, list: true }), phone: f.phone('Phone', { required: true, list: true }),
-    logo: f.file('Logo'), brand_color: f.color('Brand colour', { default: '#1557c7' }),
+    logo: f.file('Logo'), brand_color: f.color('Brand colour', { default: '#34b3ea' }),
     plan: f.select('Subscription plan', ['trial', 'standard', 'premium'], { default: 'trial', list: true, filter: true }),
     subscription_until: f.date('Subscription valid until', { list: true }), max_facilities: f.number('Facility limit', { min: 1, integer: true, default: 5 }),
     status: f.select('Status', ['active', 'suspended'], { default: 'active', list: true, filter: true }),
@@ -73,7 +73,7 @@ resource('facilities', {
     contact_phone: f.phone('Contact phone', { required: true }), contact_email: f.email('Contact email'), logo: f.file('Logo'),
     legal_entity: f.text('Legal entity on invoices', { required: true }), gstin: f.text('GSTIN', { pattern: GST_RE, patternHint: 'must be a valid 15-character GSTIN' }),
     invoice_prefix: f.text('Invoice prefix', { required: true, max: 6, pattern: '^[A-Z0-9]+$', patternHint: 'can use capital letters and numbers' }),
-    latitude: f.number('Latitude', { min: -90, max: 90, help: 'Used for app check-in' }), longitude: f.number('Longitude', { min: -180, max: 180 }), status: ACTIVE,
+    latitude: f.number('Latitude', { min: -90, max: 90, help: 'Fill both with "Use my current location" below' }), longitude: f.number('Longitude', { min: -180, max: 180 }), status: ACTIVE,
   },
   computed: {
     beds: { label: 'Beds', type: 'number', list: true, sql: 'SELECT COUNT(*) FROM beds WHERE facility_id=t.id' },

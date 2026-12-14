@@ -33,7 +33,6 @@ export const SETTINGS = {
     selfie: f.bool('Selfie required for app check-in', { default: true }),
     face_check: f.bool('Face check for app check-in', { default: false, help: 'Residents prove it is them with their face. Register each face first under Attendance › Face ID.' }),
     face_threshold: f.number('Face match threshold', { default: 0.6, min: 0.5, max: 0.9, when: { face_check: true }, help: 'Higher is stricter. 0.6 suits most hostels.' }),
-    face_steps: f.number('Liveness actions per check-in', { default: 2, min: 1, max: 3, integer: true, when: { face_check: true }, help: 'Random head turns or a blink the resident must do.' }),
     face_min_liveness: f.number('Minimum liveness score', { default: 0.5, min: 0, max: 1, when: { face_check: true } }),
     face_min_antispoof: f.number('Minimum anti-spoof score', { default: 0.25, min: 0, max: 1, when: { face_check: true } }),
     face_lock_after: f.number('Lock face check after failed tries (15 minutes)', { default: 5, min: 3, max: 20, integer: true, when: { face_check: true } }),

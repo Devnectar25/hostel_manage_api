@@ -22,40 +22,27 @@ export function headTurn(mesh) {
 
 /** Limits used by both sides. The server's values are the ones that count. */
 export const FACE = {
-  FRONT_MAX_TURN: 0.12, // "look straight"
-  TURN_MIN: 0.2, // a deliberate head turn
-  REGISTER_TURN: [0.08, 0.45], // registration side samples: a slight, natural turn
+  FRONT_MAX_TURN: 0.15, // "look straight"
   EYES_OPEN_MIN: 0.2,
-  EYES_CLOSED_MAX: 0.16,
   MIN_FACE_SHARE: 0.22, // face width / frame width: close enough to the camera
 };
 
-/** Liveness steps the server can ask for. 'front' always comes first. */
-export const STEPS = {
-  front: 'Look straight at the camera',
-  left: 'Turn your head to your left',
-  right: 'Turn your head to your right',
-  blink: 'Blink slowly',
-};
+/**
+ * The one step of a check: a straight face with open eyes. Head turns and blinks were dropped because they were hard to
+ * get right on many phones; a live face is told from a photo or screen by the liveness and anti-spoof scores instead.
+ */
+export const STEPS = { front: 'Look straight at the camera' };
 
+const straight = (m) => Math.abs(m.turn) <= FACE.FRONT_MAX_TURN && m.eyes >= FACE.EYES_OPEN_MIN;
 /** Whether a frame's measurements show the step being done. */
-export function stepDone(step, m) {
-  if (step === 'front') return Math.abs(m.turn) <= FACE.FRONT_MAX_TURN && m.eyes >= FACE.EYES_OPEN_MIN;
-  if (step === 'left') return m.turn >= FACE.TURN_MIN;
-  if (step === 'right') return m.turn <= -FACE.TURN_MIN;
-  if (step === 'blink') return m.eyes <= FACE.EYES_CLOSED_MAX && Math.abs(m.turn) <= FACE.TURN_MIN;
-  return false;
-}
+export const stepDone = (step, m) => step === 'front' && straight(m);
+/** What to tell the person when a clear face is not yet straight on, or '' when it is. */
+export const straightHint = (m) => (Math.abs(m.turn) > FACE.FRONT_MAX_TURN ? 'Face the camera straight on' : m.eyes < FACE.EYES_OPEN_MIN ? 'Keep your eyes open' : '');
 
-/** Registration samples, in the order they are taken. */
+/** Registration samples, in the order they are taken: three straight-on pictures a moment apart. */
 export const SAMPLES = [
   { kind: 'front', text: 'Look straight at the camera' },
-  { kind: 'left', text: 'Turn your head slightly to your left' },
-  { kind: 'right', text: 'Turn your head slightly to your right' },
-  { kind: 'front2', text: 'Look straight again' },
+  { kind: 'front2', text: 'Keep looking straight' },
+  { kind: 'front3', text: 'One more, still looking straight' },
 ];
-export function sampleOk(kind, m) {
-  if (kind === 'front' || kind === 'front2') return Math.abs(m.turn) <= FACE.FRONT_MAX_TURN && m.eyes >= FACE.EYES_OPEN_MIN;
-  const [lo, hi] = FACE.REGISTER_TURN; const t = kind === 'left' ? m.turn : -m.turn;
-  return t >= lo && t <= hi && m.eyes >= FACE.EYES_OPEN_MIN;
-}
+export const sampleOk = (kind, m) => kind.startsWith('front') && straight(m);

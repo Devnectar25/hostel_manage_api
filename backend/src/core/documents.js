@@ -92,7 +92,7 @@ export async function render(format, title, subtitle, cols, rows) {
 
 /** Branded one-page document for invoices, receipts, statements and settlements. */
 export function letter({ vendor, facility, logo, title, meta, table, totals, notes }) {
-  const doc = new PDFDocument({ size: 'A4', margin: 48 }); const done = collect(doc); const color = /^#[0-9a-f]{6}$/i.test(vendor.brand_color ?? '') ? vendor.brand_color : '#1557c7'; const W = doc.page.width - 96;
+  const doc = new PDFDocument({ size: 'A4', margin: 48 }); const done = collect(doc); const color = /^#[0-9a-f]{6}$/i.test(vendor.brand_color ?? '') ? vendor.brand_color : '#34b3ea'; const W = doc.page.width - 96;
   doc.rect(0, 0, doc.page.width, 8).fill(color); let left = 48;
   if (logo) { try { doc.image(logo, 48, 34, { fit: [48, 48] }); left = 106; } catch { /* unsupported logo type: fall back to text */ } }
   doc.fillColor('#111').font('Helvetica-Bold').fontSize(16).text(pdfText(facility.legal_entity || vendor.name), left, 36, { width: 300 });

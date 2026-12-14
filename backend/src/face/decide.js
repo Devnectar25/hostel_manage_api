@@ -4,21 +4,21 @@ import { PROBLEMS, similarity, thumbDifference } from './engine.js';
 
 /** Frames of one check that look the same as each other: a replayed or repeated picture. */
 const SAME_PICTURE = 1.0;
-/** Two pictures of the same person at different angles stay above this; different people stay far below. */
+/** Two pictures of the same person stay above this; different people stay far below. */
 const SAME_PERSON = 0.5;
 
 const mean = (xs) => { const v = xs.filter((x) => typeof x === 'number'); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
 const reject = (reason, extra = {}) => ({ ok: false, reason, ...extra });
 
 /**
- * Registration samples: one face each, good quality, at the asked angle, all the same person, and not a face that is
+ * Registration samples: one face each, good quality, straight on, all the same person, and not a face that is
  * already registered for another resident. `items` is [{ kind, result }] with `result` from engine.analyse.
  */
 export async function checkRegistration(items, others, threshold) {
-  if (items.length !== SAMPLES.length || items.some((x, i) => x.kind !== SAMPLES[i].kind)) return reject('Take all four samples in order');
+  if (items.length !== SAMPLES.length || items.some((x, i) => x.kind !== SAMPLES[i].kind)) return reject(`Take all ${SAMPLES.length} samples in order`);
   for (const [i, { kind, result }] of items.entries()) {
     if (result.problem) return reject(`Sample ${i + 1}: ${PROBLEMS[result.problem]}`, { problem: result.problem });
-    if (!sampleOk(kind, result.face)) return reject(`Sample ${i + 1}: ${SAMPLES[i].text}`, { problem: 'angle' });
+    if (!sampleOk(kind, result.face)) return reject(`Sample ${i + 1}: ${SAMPLES[i].text}`, { problem: 'straight' });
   }
   const front = items[0].result.face.embedding;
   for (const [i, { result }] of items.entries()) {
@@ -33,7 +33,7 @@ export async function checkRegistration(items, others, threshold) {
 }
 
 /**
- * One check-in attempt: the frames must answer the server's challenge in order, show one live face doing each step,
+ * One check-in attempt: the frames must answer the server's challenge in order (today one straight-on frame), show one live face,
  * be the same person throughout, be different pictures, and the front frame must match the resident's templates.
  * `frames` is [{ step, result }]; `templates` is [{ embedding }]; `s` is the attendance settings.
  */
@@ -63,9 +63,5 @@ export async function checkVerification(steps, frames, templates, s) {
   return { ok: true, ...scores };
 }
 
-/** A random challenge: always "look straight" first, then `count` different actions in random order. */
-export function newSteps(count, random = Math.random) {
-  const pool = ['left', 'right', 'blink'];
-  for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
-  return ['front', ...pool.slice(0, Math.max(1, Math.min(3, count)))];
-}
+/** The steps of a check: one straight-on picture. (`count` is kept for older settings and ignored.) */
+export function newSteps() { return ['front']; }
