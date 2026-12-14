@@ -17,7 +17,7 @@ import { cell, importRows, importTemplate, letter, render, rs } from './core/doc
 import { AppError, addDays, addMonths, bad, clock, fieldError, fmtDate, forbidden, notFound, nowIso, safeEqual, sha, today } from './core/util.js';
 import './modules/setup.js';
 import { advanceOf, balanceOf, confirmOrder, createOrder, receiptSign, residentInfo, statement } from './modules/billing.js';
-import { requestRulesOtp, runRecurring, settlementPreview } from './modules/residents.js';
+import { renameParents, requestRulesOtp, runRecurring, settlementPreview } from './modules/residents.js';
 import { distance, mark } from './modules/operations.js';
 import { guestRoomFree, logResident, publicPass, readResidentQr, residentQr, scan, slots } from './modules/gate.js';
 import './modules/charges.js';
@@ -31,6 +31,10 @@ import { profileOf as faceProfileOf } from './face/store.js';
 syncSchema(SYSTEM_SQL + EXTRA_SQL);
 // The default brand colour changed: vendors still on the old default (never customised) move to the new one.
 db.run("UPDATE vendors SET brand_color='#34b3ea' WHERE brand_color IS NULL OR lower(brand_color)='#1557c7'");
+// The top role was called "Vendor Admin"; it is now "Owner".
+db.run("UPDATE roles SET name='Owner' WHERE system=1 AND name='Vendor Admin'");
+// Parents named after a child pick up the child's current name.
+renameParents();
 // A new database has no one who can sign in: create the platform owner from OWNER_EMAIL and OWNER_PASSWORD.
 if (process.env.OWNER_EMAIL && process.env.OWNER_PASSWORD && !db.val('SELECT COUNT(*) FROM users')) {
   const now = nowIso();
@@ -132,6 +136,15 @@ api.use((req, res, next) => {
   req.session = s.session; req.ctx = buildContext(s.user, { facility: req.get('x-facility') || req.query.facility, ip: ip(req), vendorOverride: s.session.vendor_override });
   return next();
 });
+// Live updates: every saved change moves the vendor's counter, so all open screens on every device reload within seconds.
+// Vendor 0 is the platform itself (plans, vendors), which every screen watches.
+const bumpLive = (vendorId) => db.run('INSERT INTO live_versions VALUES (?,1) ON CONFLICT (vendor_id) DO UPDATE SET v=live_versions.v+1', vendorId ?? 0);
+api.use((req, res, next) => {
+  if (req.method === 'GET' || req.path === '/pay/order') return next();
+  const send = res.json.bind(res);
+  res.json = (body) => { if (res.statusCode < 400) { try { bumpLive(req.ctx.vendorId); } catch (e) { console.error('Live update counter', e.message); } } return send(body); };
+  return next();
+});
 // When a subscription ends, staff can still look things up, export and handle emergencies, but not change other records. Residents are not affected.
 api.use((req, res, next) => {
   const { ctx } = req; if (req.method === 'GET' || ctx.portal !== 'staff' || ctx.support || /^\/(me|notifications\/read|auth|r\/emergencies)\b/.test(req.path)) return next();
@@ -159,6 +172,14 @@ api.put('/me/photo', (req, res) => {
   if (id !== null) { const { meta } = readFile(req.ctx, id); if (!String(meta.mime).startsWith('image/')) throw fieldError('photo', 'Choose an image file'); }
   tx(() => { db.update('users', req.ctx.user.id, { photo: id }); audit(req.ctx, id ? 'profile photo set' : 'profile photo removed', 'users', req.ctx.user.id); });
   res.json({ ok: true, photo: id });
+});
+// Staff change the name shown on their own account.
+api.put('/me/name', (req, res) => {
+  if (!['staff', 'platform'].includes(req.ctx.portal) || req.ctx.support) throw forbidden();
+  const name = String(req.body.name ?? '').trim().replace(/\s+/g, ' ');
+  if (name.length < 2 || name.length > 80) throw fieldError('name', 'Enter your name (2 to 80 characters)');
+  tx(() => { db.update('users', req.ctx.user.id, { name }); audit(req.ctx, 'name change', 'users', req.ctx.user.id); });
+  res.json({ ok: true, name });
 });
 api.post('/me/password', (req, res) => {
   const u = req.ctx.user; if (!u.password_hash) throw bad('This account signs in with a mobile code');
@@ -205,7 +226,7 @@ api.get('/qr', async (req, res) => { const text = String(req.query.text ?? ''); 
 /* ---------- settings ---------- */
 function settingsTarget(req, action) {
   need(req.ctx, 'facilities', action);
-  const id = req.query.scope === 'vendor' ? null : Number(req.query.scope); if (id === null) { if (!req.ctx.owner) throw forbidden('Only the Vendor Admin can change shared settings'); return null; }
+  const id = req.query.scope === 'vendor' ? null : Number(req.query.scope); if (id === null) { if (!req.ctx.owner) throw forbidden('Only the owner can change shared settings'); return null; }
   if (!req.ctx.facilityIds.includes(id)) throw forbidden(); return id;
 }
 api.get('/settings', staffOnly, (req, res) => res.json({ schema: SETTINGS, groups: settingsView(req.ctx.vendorId, settingsTarget(req, 'view')) }));
@@ -254,8 +275,8 @@ function billable(req, id) { const r = engine.find(req.ctx, resources.residents,
 api.get('/ledger/:id', (req, res) => { const r = billable(req, req.params.id); res.json({ resident: who(r.id), ...statement(r.id, req.query.from, req.query.to) }); });
 api.post('/billing/run', staffOnly, (req, res) => { need(req.ctx, 'fees', 'create'); let n = 0; tx(() => { for (const id of req.ctx.active) n += runRecurring({ ...req.ctx, system: true }, id); audit(req.ctx, 'run billing', 'invoices', null, null, { invoices: n }); }); res.json({ message: n ? `${n} invoices created` : 'Everyone is already billed for this period' }); });
 api.get('/stays/:id/settlement', staffOnly, (req, res) => { need(req.ctx, 'residents', 'edit'); const a = engine.find(req.ctx, resources.allotments, req.params.id); const exit = String(req.query.exit_date ?? today()); if (!/^\d{4}-\d{2}-\d{2}$/.test(exit) || exit < a.start_date) throw bad('Choose a date after check-in'); let damages = []; try { damages = JSON.parse(req.query.damages ?? '[]').filter((x) => Number.isInteger(x?.amount) && x.amount > 0); } catch { /* ignore incomplete rows while typing */ } const reading = Number(req.query.reading); res.json(settlementPreview(req.ctx, a, exit, damages, req.query.reading && Number.isFinite(reading) ? reading : null)); });
-api.post('/pay/order', clientOnly, (req, res) => res.status(201).json(tx(() => createOrder(req.ctx, { residentId: Number(req.body.resident_id) || req.ctx.residentIds[0], amount: req.body.amount, invoiceIds: req.body.invoice_ids }))));
-api.post('/pay/confirm', clientOnly, (req, res) => res.json(tx(() => confirmOrder(req.ctx, String(req.body.order_id), req.body))));
+api.post('/pay/order', clientOnly, async (req, res) => res.status(201).json(await createOrder(req.ctx, { residentId: Number(req.body.resident_id) || req.ctx.residentIds[0], amount: req.body.amount, invoiceIds: req.body.invoice_ids })));
+api.post('/pay/confirm', clientOnly, async (req, res) => res.json(await confirmOrder(req.ctx, String(req.body.order_id), req.body)));
 async function brand(ctx, facilityId) { const vendor = db.get('SELECT * FROM vendors WHERE id=?', ctx.vendorId); const facility = db.get('SELECT * FROM facilities WHERE id=?', facilityId); let logo = null; const id = facility.logo || vendor.logo; if (id) { try { logo = readFile({ ...ctx, portal: 'staff' }, id).data; } catch { logo = null; } } return { vendor, facility, logo }; }
 const pdf = (res, name, data) => res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="${name.replace(/[^\w.-]+/g, '-')}.pdf"` }).send(data);
 api.get('/invoices/:id/pdf', async (req, res) => {
@@ -351,7 +372,8 @@ api.get('/changes', (req, res) => {
   const note = db.val('SELECT MAX(id) FROM notifications WHERE user_id=?', c.user.id);
   // The platform team can rename or rebrand a vendor; that is audited without the vendor's id, so watch the vendor row too.
   const brand = c.vendorId ? db.val('SELECT updated_at FROM vendors WHERE id=?', c.vendorId) : null;
-  res.set('Cache-Control', 'no-store').json({ v: `${at ?? ''}|${note ?? 0}|${brand ?? ''}` });
+  const saved = db.all('SELECT vendor_id, v FROM live_versions WHERE vendor_id IN (?, 0)', c.vendorId ?? 0).map((r) => `${r.vendor_id}:${r.v}`).sort().join(',');
+  res.set('Cache-Control', 'no-store').json({ v: `${at ?? ''}|${note ?? 0}|${brand ?? ''}|${saved}` });
 });
 
 /* ---------- resident and parent portal ---------- */

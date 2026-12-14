@@ -298,7 +298,7 @@ resource('discipline', {
       run(ctx, r, d) {
         const need = getSettings(ctx.vendorId, r.facility_id, 'discipline')[`approve_${d.action}`]; const level = { none: 0, manager: 2, owner: 3 }[need]; const row = change(ctx, 'discipline', r.id, { action: d.action, amount: d.amount, remarks: d.remarks, proposed_by: ctx.user.id }, 'decide'); activity(ctx, 'discipline', r.id, `${humanize(d.action)} proposed`, d.remarks);
         if (ctx.level >= level) { finish(ctx, row); return { message: 'Action recorded' }; }
-        transition(ctx, 'discipline', row, { status: 'pending_approval' }, `Waiting for ${need === 'owner' ? 'Vendor Admin' : 'manager'} approval`); tellStaff(ctx, r.facility_id, 'discipline', 'approve', level, 'approval_needed', { message: `${humanize(d.action)} for ${residentInfo(r.resident_id).name} (case #${r.id})` }, '/r/discipline'); return { message: 'Sent for approval' };
+        transition(ctx, 'discipline', row, { status: 'pending_approval' }, `Waiting for ${need === 'owner' ? 'owner' : 'manager'} approval`); tellStaff(ctx, r.facility_id, 'discipline', 'approve', level, 'approval_needed', { message: `${humanize(d.action)} for ${residentInfo(r.resident_id).name} (case #${r.id})` }, '/r/discipline'); return { message: 'Sent for approval' };
       },
     },
     approve: { label: 'Approve action', tone: 'success', perm: 'approve', when: (r, ctx) => r.status === 'pending_approval' && ctx.level >= { none: 0, manager: 2, owner: 3 }[getSettings(r.vendor_id, r.facility_id, 'discipline')[`approve_${r.action}`]], run: (ctx, r) => { finish(ctx, r); } },

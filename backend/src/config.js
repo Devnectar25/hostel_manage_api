@@ -24,6 +24,8 @@ export const config = {
   // Anyone who knows a phone number can then sign in as that person: never turn it on for real use.
   showOtp: env.SHOW_OTP_ON_SCREEN === 'true' || (!production && env.DEV_SHOW_OTP !== 'false'),
   inMemory: env.DB_MEMORY === '1',
+  // Online payments go through Razorpay when both keys are set; otherwise a built-in test checkout is used.
+  razorpay: env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET ? { keyId: env.RAZORPAY_KEY_ID.trim(), keySecret: env.RAZORPAY_KEY_SECRET.trim() } : null,
   timeZone: process.env.TZ,
 };
 fs.mkdirSync(config.dataDir, { recursive: true });

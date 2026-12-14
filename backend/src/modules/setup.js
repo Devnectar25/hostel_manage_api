@@ -35,7 +35,7 @@ export const ROOM_TYPES = ['single', 'double', 'triple', 'dormitory'];
 const ACTIVE = f.select('Status', ['active', 'inactive'], { default: 'active', list: true, filter: true });
 
 resource('vendors', {
-  title: 'Vendor', plural: 'Vendors', scope: 'platform', module: 'platform', label: 't.name', search: ['email', 'phone'],
+  title: 'Organisation', plural: 'Organisations', scope: 'platform', module: 'platform', label: 't.name', search: ['email', 'phone'],
   fields: {
     name: f.text('Business name', { required: true, list: true }), legal_name: f.text('Legal name'), contact_name: f.text('Contact person', { required: true, list: true }),
     email: f.email('Email', { required: true, list: true }), phone: f.phone('Phone', { required: true, list: true }),
@@ -57,6 +57,11 @@ resource('vendors', {
       for (const h of DEFAULT_HEADS) insert(vctx, 'charge_heads', h);
       if (db.get("SELECT 1 x FROM users WHERE email=? AND portal IN ('staff','platform')", data.admin_email)) throw fieldError('admin_email', 'This email already has an account');
       insert(vctx, 'users', { name: data.admin_name, email: data.admin_email, password_hash: checkNewPassword(data.admin_password), portal: 'staff', role_id: adminRole, status: 'active' });
+    },
+    // The contact person is the owner: renaming them renames the owner's login that still carries the old name.
+    updated(ctx, vendor, prev) {
+      if (!vendor.contact_name || vendor.contact_name === prev.contact_name) return;
+      db.run("UPDATE users SET name=? WHERE vendor_id=? AND name=? AND portal='staff' AND role_id IN (SELECT id FROM roles WHERE vendor_id=? AND system=1)", vendor.contact_name, vendor.id, prev.contact_name, vendor.id);
     },
   },
 });
@@ -82,7 +87,7 @@ resource('facilities', {
   hooks: {
     before(ctx, data, prev) {
       if (!prev) {
-        if (!ctx.owner) throw forbidden('Only the Vendor Admin can create facilities');
+        if (!ctx.owner) throw forbidden('Only the owner can create facilities');
         const max = db.val('SELECT max_facilities FROM vendors WHERE id=?', ctx.vendorId);
         if (max && db.val('SELECT COUNT(*) FROM facilities WHERE vendor_id=?', ctx.vendorId) >= max) throw conflict(`Your plan allows ${max} facilities. Contact support to add more.`);
         ctx.facilityIds = [...ctx.facilityIds];
@@ -167,7 +172,7 @@ resource('roles', {
   locked: (r) => Boolean(r.system),
   hooks: {
     before(ctx, data) {
-      if (!ctx.owner) throw forbidden('Only the Vendor Admin can manage roles');
+      if (!ctx.owner) throw forbidden('Only the owner can manage roles');
       if (!data.permissions) return;
       const clean = {};
       for (const [m, acts] of Object.entries(data.permissions)) if (Object.hasOwn(MODULES, m) && Array.isArray(acts)) { const ok = ACTIONS.filter((a) => acts.includes(a)); if (ok.length) clean[m] = ok.includes('view') ? ok : ['view', ...ok]; }
@@ -183,7 +188,7 @@ resource('users', {
   optionsWhere: "t.status='active'", duplicate: 'This email already has an account',
   fields: {
     name: f.text('Full name', { required: true, list: true }), email: f.email('Login email', { required: true, list: true }), phone: f.phone('Mobile', { required: true, list: true }), photo: f.file('Profile photo', { accept: 'image/*' }),
-    role_id: f.ref('Role', 'roles', { required: true, list: true, filter: true }), facility_ids: f.refs('Facilities', 'facilities', { list: true, help: 'Vendor Admins always see every facility' }),
+    role_id: f.ref('Role', 'roles', { required: true, list: true, filter: true }), facility_ids: f.refs('Facilities', 'facilities', { list: true, help: 'Owners always see every facility' }),
     block_ids: f.refs('Limit to blocks (optional)', 'blocks'), floor_ids: f.refs('Limit to floors (optional)', 'floors'), status: ACTIVE,
     password: f.password('Password', { virtual: true, secret: true, help: 'Required for new users. Leave blank to keep the current password.' }),
     password_hash: f.text('', { secret: true, form: false }), totp_secret: f.text('', { secret: true, form: false }), totp_on: f.bool('Two-factor on', { form: false, list: true }),

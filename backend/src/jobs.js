@@ -5,7 +5,7 @@ import { deleteFile, putBlob } from './core/files.js';
 import { cell, render } from './core/documents.js';
 import { flushOutbox, notify } from './core/notify.js';
 import { addDays, addMonths, clock, dateOf, nowIso, today } from './core/util.js';
-import { runAutoPay, runLateFees, runReminders } from './modules/billing.js';
+import { runAutoPay, runLateFees, runReminders, settlePending } from './modules/billing.js';
 import { applyRevisions, runRecurring, runRetention } from './modules/residents.js';
 import { runEscalations, runLeaves, runRollCalls, runSos } from './modules/operations.js';
 import { runParcels, runVisitors } from './modules/gate.js';
@@ -55,6 +55,7 @@ export const JOBS = {
   visitors: { every: 5, run: perFacility(runVisitors) },
   escalations: { every: 5, run: perFacility(runEscalations) },
   billing: { daily: 1, run: perFacility((ctx, id) => { applyRevisions(ctx, id); runRecurring(ctx, id); runLateFees(ctx, id); }) },
+  payments: { every: 10, run: () => settlePending() }, // online payments whose confirmation never arrived
   autopay: { daily: 8, run: perFacility(runAutoPay) },
   reminders: { daily: 9, run: perFacility(runReminders) },
   parcels: { daily: 10, run: perFacility(runParcels) },

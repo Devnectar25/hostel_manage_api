@@ -130,8 +130,25 @@ function syncAccounts(ctx, r) {
   if (r.guardian_phone) p ??= db.insert('users', { ...base, portal: 'parent', name: r.guardian_name || `Parent of ${r.name}`, phone: r.guardian_phone, email: r.guardian_email });
   // A parent whose number was changed or removed loses access at once.
   for (const old of db.all('SELECT user_id id FROM guardians WHERE resident_id=? AND user_id<>?', r.id, p ?? 0)) { db.run('DELETE FROM guardians WHERE resident_id=? AND user_id=?', r.id, old.id); endUserSessions(old.id); }
-  if (p) db.run('INSERT INTO guardians VALUES (?,?) ON CONFLICT DO NOTHING', p, r.id);
+  if (p) {
+    db.run('INSERT INTO guardians VALUES (?,?) ON CONFLICT DO NOTHING', p, r.id);
+    if (r.guardian_name && !isPlaceholder(r.guardian_name)) db.run('UPDATE users SET name=? WHERE id=? AND name<>?', r.guardian_name, p, r.guardian_name); else nameParent(p);
+    if (r.guardian_email) db.run('UPDATE users SET email=? WHERE id=?', r.guardian_email, p);
+  }
 }
+const isPlaceholder = (name) => String(name).startsWith('Parent of ');
+/** A parent without a name of their own is called after their children, so renaming a resident renames the parent too. */
+function nameParent(userId) {
+  const user = db.get('SELECT name FROM users WHERE id=?', userId); if (!user || (user.name && !isPlaceholder(user.name))) return;
+  const kids = db.all('SELECT r.name FROM guardians g JOIN residents r ON r.id=g.resident_id WHERE g.user_id=? ORDER BY r.id', userId).map((k) => k.name);
+  if (!kids.length) return;
+  const name = `Parent of ${kids.length <= 2 ? kids.join(' and ') : `${kids[0]} and ${kids.length - 1} others`}`;
+  if (name !== user.name) db.run('UPDATE users SET name=? WHERE id=?', name, userId);
+  // The guardian name on the resident's record shows the same, if it was only a placeholder.
+  db.run("UPDATE residents SET guardian_name=? WHERE guardian_name LIKE 'Parent of %' AND guardian_name<>? AND id IN (SELECT resident_id FROM guardians WHERE user_id=?)", name, name, userId);
+}
+/** Brings every auto-named parent in line with their children's current names. */
+export function renameParents() { for (const u of db.all("SELECT id FROM users WHERE portal='parent' AND name LIKE 'Parent of %'")) nameParent(u.id); }
 
 resource('enquiries', {
   title: 'Enquiry', plural: 'Enquiries', module: 'residents', label: 't.name', search: ['phone', 'email'],
