@@ -1,7 +1,7 @@
 // Face check-in: the real models on real images, the decisions, and the API end to end.
 // Test faces are public-domain StyleGAN portraits from Wikimedia Commons (the people do not exist); see fixtures/face/README.md.
-// Head turns are imitated by squeezing one side of a frontal face, which the face mesh reads as a turn. A real blink cannot
-// be made from a still picture, so blink is covered with landmark tests here and must be tried on a phone.
+// A check is one straight-on picture. Turned heads (which must be refused) are imitated by squeezing one side of a
+// frontal face, which the face mesh reads as a turn.
 process.env.DB_MEMORY = '1';
 process.env.DATA_DIR = './data/test-face';
 const { test, before, after } = await import('node:test');
@@ -16,7 +16,7 @@ const { runJob } = await import('../src/jobs.js');
 const { analyse, decode, similarity } = await import('../src/face/engine.js');
 const { checkVerification, newSteps } = await import('../src/face/decide.js');
 const { seal, unseal } = await import('../src/face/store.js');
-const { FACE, eyeOpenness, headTurn, sampleOk, stepDone } = await import('../../shared/face.js');
+const { FACE, eyeOpenness, headTurn, sampleOk, stepDone, straightHint } = await import('../../shared/face.js');
 
 const DIR = new URL('./fixtures/face/', import.meta.url);
 const img = (name) => fs.readFileSync(new URL(name, DIR));
@@ -37,8 +37,7 @@ const who = (file) => (file.startsWith('person-b') ? 'b' : 'a');
 const posed = (file, p) => { const s = SQUEEZE[who(file)][p]; return s ? turned(img(file), ...s) : img(file); };
 const pose = { left: (b) => turned(b, 0.5, 'R'), right: (b) => turned(b, 0.3, 'L') };
 const samplesOf = (file, front2 = file) => [
-  { kind: 'front', image: b64(img(file)) }, { kind: 'left', image: b64(posed(file, 'slightLeft')) },
-  { kind: 'right', image: b64(posed(file, 'slightRight')) }, { kind: 'front2', image: b64(img(front2)) },
+  { kind: 'front', image: b64(img(file)) }, { kind: 'front2', image: b64(img(front2)) }, { kind: 'front3', image: b64(img(file)) },
 ];
 
 let server; let base; let S; const U = {};
@@ -103,10 +102,11 @@ test('the same face matches across light, size and slight turns; different peopl
   for (let i = 0; i < 4; i++) for (let j = i + 1; j < 4; j++) { const s = await similarity(faces[i], faces[j]); assert.ok(s < 0.5, `people ${i} and ${j} similarity ${s}`); }
 });
 
-test('imitated head turns are measured in the right direction', async () => {
+test('a straight face passes the check; a turned head does not, and is told to face the camera', async () => {
+  const front = (await analyse(img('person-a.jpg'))).face; assert.ok(stepDone('front', front), `front turn ${front.turn}`); assert.equal(straightHint(front), '');
   const left = (await analyse(posed('person-a.jpg', 'left'))).face; const right = (await analyse(posed('person-a.jpg', 'right'))).face;
-  assert.ok(stepDone('left', left), `left turn ${left.turn}`); assert.ok(stepDone('right', right), `right turn ${right.turn}`);
-  assert.ok(!stepDone('left', right) && !stepDone('right', left));
+  assert.ok(left.turn > FACE.FRONT_MAX_TURN, `left turn ${left.turn}`); assert.ok(right.turn < -FACE.FRONT_MAX_TURN, `right turn ${right.turn}`);
+  assert.ok(!stepDone('front', left) && !stepDone('front', right)); assert.equal(straightHint(left), 'Face the camera straight on');
 });
 
 /* ---------- the shared measurements, on landmark positions ---------- */
@@ -117,21 +117,21 @@ function mesh({ eyeGap = 8, nose = 0 } = {}) {
   return m;
 }
 test('eye openness tells open eyes from a blink, and head turn has the agreed sign', () => {
-  assert.ok(eyeOpenness(mesh({ eyeGap: 9 })) >= FACE.EYES_OPEN_MIN); assert.ok(eyeOpenness(mesh({ eyeGap: 2 })) <= FACE.EYES_CLOSED_MAX);
+  assert.ok(eyeOpenness(mesh({ eyeGap: 9 })) >= FACE.EYES_OPEN_MIN); assert.ok(eyeOpenness(mesh({ eyeGap: 2 })) < FACE.EYES_OPEN_MIN);
   assert.equal(headTurn(mesh()), 0); assert.ok(headTurn(mesh({ nose: 25 })) > 0); assert.ok(headTurn(mesh({ nose: -25 })) < 0);
-  assert.ok(stepDone('blink', { eyes: 0.1, turn: 0 })); assert.ok(!stepDone('blink', { eyes: 0.3, turn: 0 })); assert.ok(!stepDone('front', { eyes: 0.1, turn: 0 }));
-  assert.ok(sampleOk('left', { turn: 0.15, eyes: 0.3 })); assert.ok(!sampleOk('left', { turn: 0.6, eyes: 0.3 })); assert.ok(!sampleOk('right', { turn: 0.15, eyes: 0.3 }));
+  assert.ok(stepDone('front', { eyes: 0.3, turn: 0.1 })); assert.ok(!stepDone('front', { eyes: 0.1, turn: 0 })); assert.ok(!stepDone('blink', { eyes: 0.1, turn: 0 }));
+  assert.equal(straightHint({ eyes: 0.1, turn: 0 }), 'Keep your eyes open');
+  assert.ok(sampleOk('front3', { turn: 0.1, eyes: 0.3 })); assert.ok(!sampleOk('front2', { turn: 0.3, eyes: 0.3 })); assert.ok(!sampleOk('left', { turn: 0, eyes: 0.3 }));
 });
-test('challenges start with "look straight" and then ask for different random actions', () => {
-  const seen = new Set();
-  for (let i = 0; i < 60; i++) { const s = newSteps(2); assert.equal(s[0], 'front'); assert.equal(s.length, 3); assert.equal(new Set(s).size, 3); seen.add(s.slice(1).join()); }
-  assert.ok(seen.size >= 4, 'the order of actions varies'); assert.equal(newSteps(9).length, 4); assert.equal(newSteps(0).length, 2);
+test('a check asks for one straight-on picture only', () => {
+  assert.deepEqual(newSteps(), ['front']); assert.deepEqual(newSteps(3), ['front']);
 });
-test('the same picture sent for every step is refused as a replay', async () => {
-  const front = await analyse(img('person-a.jpg')); const copy = { ...front, face: { ...front.face, turn: 0.3 } }; // a doctored measurement, same pixels
+test('a picture that is not straight on is refused before matching', async () => {
+  const front = await analyse(img('person-a.jpg')); const turned = { ...front, face: { ...front.face, turn: 0.3 } };
   const s = { face_threshold: 0.6, face_min_liveness: 0, face_min_antispoof: 0 };
-  const v = await checkVerification(['front', 'left'], [{ step: 'front', result: front }, { step: 'left', result: copy }], [{ embedding: front.face.embedding }], s);
-  assert.equal(v.ok, false); assert.equal(v.problem, 'replay');
+  assert.equal((await checkVerification(['front'], [{ step: 'front', result: front }], [{ embedding: front.face.embedding }], s)).ok, true);
+  const v = await checkVerification(['front'], [{ step: 'front', result: turned }], [{ embedding: front.face.embedding }], s);
+  assert.equal(v.ok, false); assert.equal(v.problem, 'challenge');
 });
 
 /* ---------- registration through the API ---------- */
@@ -150,9 +150,9 @@ test('bad samples are refused with the sample and the reason, and nothing is sto
   assert.match((await U.warden.fails('POST', '/face/register', 400, with0('no-face.jpg'))).error, /Sample 1: No face/);
   assert.match((await U.warden.fails('POST', '/face/register', 400, with0('two-faces.jpg'))).error, /Sample 1: More than one face/);
   assert.match((await U.warden.fails('POST', '/face/register', 400, with0('blurry.jpg'))).error, /Sample 1: .*blurred/);
-  const flat = samplesOf('person-a.jpg'); flat[1] = { kind: 'left', image: b64(img('person-a.jpg')) };
-  assert.match((await U.warden.fails('POST', '/face/register', 400, { resident_id: id, consent: true, samples: flat })).error, /Sample 2: Turn your head slightly to your left/);
-  const mixed = samplesOf('person-a.jpg'); mixed[3] = { kind: 'front2', image: b64(img('person-b.jpg')) };
+  const turnedAway = samplesOf('person-a.jpg'); turnedAway[1] = { kind: 'front2', image: b64(posed('person-a.jpg', 'left')) };
+  assert.match((await U.warden.fails('POST', '/face/register', 400, { resident_id: id, consent: true, samples: turnedAway })).error, /Sample 2: Keep looking straight/);
+  const mixed = samplesOf('person-a.jpg'); mixed[2] = { kind: 'front3', image: b64(img('person-b.jpg')) };
   assert.match((await U.warden.fails('POST', '/face/register', 400, { resident_id: id, consent: true, samples: mixed })).error, /same person/);
   assert.equal(db.val('SELECT COUNT(*) FROM face_profiles'), 0);
   assert.ok(db.val("SELECT COUNT(*) FROM face_logs WHERE action='register' AND status='rejected'") >= 5, 'refusals are logged');
@@ -160,9 +160,9 @@ test('bad samples are refused with the sample and the reason, and nothing is sto
 
 test('a face is registered, stored only encrypted, and never sent back', async () => {
   const r = await U.warden.ok('POST', '/face/register', { resident_id: S.first[0], consent: true, samples: samplesOf('person-a.jpg', 'person-a-bright.jpg') });
-  assert.equal(r.samples, 4);
+  assert.equal(r.samples, 3);
   const rows = db.all('SELECT s.template, p.resident_id FROM face_samples s JOIN face_profiles p ON p.id=s.profile_id');
-  assert.equal(rows.length, 4);
+  assert.equal(rows.length, 3);
   for (const x of rows) {
     const blob = Buffer.from(x.template); assert.equal(blob.length, 12 + 4096 + 16, 'iv, 1024 floats, tag');
     assert.equal(unseal(x.resident_id, x.template).length, 1024);
@@ -170,7 +170,7 @@ test('a face is registered, stored only encrypted, and never sent back', async (
   }
   const plain = Buffer.from(Float32Array.from([0.5, -0.25]).buffer); assert.notDeepEqual(seal(1, [0.5, -0.25]).subarray(12, 20), plain);
   const view = await U.warden.ok('GET', `/face/profile/${S.first[0]}`);
-  assert.equal(view.registered, true); assert.equal(view.samples.length, 4);
+  assert.equal(view.registered, true); assert.equal(view.samples.length, 3);
   const text = JSON.stringify(view); assert.ok(!/template|embedding/.test(text), 'no biometric data in the response');
   await U.warden.fails('GET', '/r/face_profiles', 404); await U.warden.fails('GET', '/r/face_samples', 404);
   await U.a.fails('GET', `/face/profile/${S.first[0]}`, 403);
@@ -185,7 +185,7 @@ test('a second registration and the same face for another resident are refused',
 /* ---------- checking in ---------- */
 
 test('face check-in: challenge, server-side verification, then attendance marked once', async () => {
-  await U.admin.ok('PUT', `/settings/attendance?scope=${S.boys}`, { face_check: true, face_lock_after: 3, face_steps: 1 });
+  await U.admin.ok('PUT', `/settings/attendance?scope=${S.boys}`, { face_check: true, face_lock_after: 3 });
   const call = await U.warden.ok('POST', '/r/roll_calls', { name: 'Face test', time: '00:00' }, { facility: S.boys });
   const home = await U.a.ok('GET', '/my/home'); assert.equal(home.checkin.face, true); assert.equal(home.checkin.face_registered, true);
   await U.a.fails('POST', '/attendance/check-in', 400, HERE); // no verification
@@ -237,13 +237,13 @@ test('the change version moves when something is saved, so open screens reload',
   assert.notEqual((await U.warden.ok('GET', '/changes')).v, a); assert.notEqual((await U.a.ok('GET', '/changes')).v, ra);
 });
 
-test('another person, a skipped action and an expired check are refused and logged', async () => {
+test('another person, a turned head and an expired check are refused and logged', async () => {
   const before = db.val("SELECT COUNT(*) FROM face_logs WHERE resident_id=? AND action='verify' AND status='rejected'", S.first[0]);
   const ch = await challenge(U.a);
   const wrong = await U.a.fails('POST', '/face/verify', 422, { challenge_id: ch.id, frames: framesFor(ch, 'person-c.jpg') });
   assert.equal(wrong.verified, false); assert.equal(wrong.problem, 'mismatch'); assert.ok(wrong.similarity < 0.6);
-  const ch2 = await challenge(U.a); const still = ch2.steps.map((step, i) => ({ step, image: b64(i ? img('person-a-bright.jpg') : img('person-a.jpg')) })); // never turns
-  assert.equal((await U.a.fails('POST', '/face/verify', 422, { challenge_id: ch2.id, frames: still })).problem, 'challenge');
+  const ch2 = await challenge(U.a); const away = ch2.steps.map((step) => ({ step, image: b64(posed('person-a.jpg', 'left')) })); // not facing the camera
+  assert.equal((await U.a.fails('POST', '/face/verify', 422, { challenge_id: ch2.id, frames: away })).problem, 'challenge');
   assert.equal(db.val("SELECT COUNT(*) FROM face_logs WHERE resident_id=? AND action='verify' AND status='rejected'", S.first[0]), before + 2);
   const ch3 = await U.a.ok('POST', '/face/challenge'); clock.set(new Date(Date.now() + 5 * 6e4).toISOString());
   await U.a.fails('POST', '/face/verify', 400, { challenge_id: ch3.id, frames: framesFor(ch3, 'person-a.jpg') }); clock.set(null);
@@ -270,9 +270,9 @@ test('re-registration needs a reason; replacing retires the old samples', async 
   await U.warden.fails('POST', '/face/reregister', 400, { resident_id: S.first[0], consent: true, mode: 'replace', samples: samplesOf('person-a.jpg') });
   await U.warden.ok('POST', '/face/reregister', { resident_id: S.first[0], consent: true, mode: 'replace', reason: 'New glasses', samples: samplesOf('person-a-bright.jpg') });
   const profile = await U.warden.ok('GET', `/face/profile/${S.first[0]}`);
-  assert.equal(profile.samples.filter((s) => s.status === 'active').length, 4); assert.equal(profile.samples.filter((s) => s.status === 'retired').length, 4);
+  assert.equal(profile.samples.filter((s) => s.status === 'active').length, 3); assert.equal(profile.samples.filter((s) => s.status === 'retired').length, 3);
   await U.warden.ok('POST', '/face/reregister', { resident_id: S.first[0], consent: true, mode: 'add', reason: 'Beard grown', samples: samplesOf('person-a-dim.jpg') });
-  assert.equal((await U.warden.ok('GET', `/face/profile/${S.first[0]}`)).samples.filter((s) => s.status === 'active').length, 8);
+  assert.equal((await U.warden.ok('GET', `/face/profile/${S.first[0]}`)).samples.filter((s) => s.status === 'active').length, 6);
   await U.maintenance.fails('POST', '/face/reregister', 403, { resident_id: S.first[0], consent: true, mode: 'add', reason: 'x'.repeat(10), samples: samplesOf('person-a.jpg') });
 });
 

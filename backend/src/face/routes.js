@@ -11,7 +11,8 @@ import { getSettings } from '../core/settings.js';
 import { rateLimit } from '../core/auth.js';
 import { AppError, bad, clock, fieldError, forbidden, notFound, nowIso } from '../core/util.js';
 import { residentInfo, tellStaff } from '../modules/billing.js';
-import { analyse } from './engine.js';
+import { waitUntil } from '@vercel/functions';
+import { analyse, warmUp } from './engine.js';
 import { checkRegistration, checkVerification, newSteps } from './decide.js';
 import * as store from './store.js';
 
@@ -151,14 +152,15 @@ router.delete('/me', (req, res) => {
   res.json({ ok: true, message: 'Your face data was deleted. Ask the warden to mark your attendance.' });
 });
 
-/** Starts one check: a random set of actions the resident must do within two minutes. Single use. */
+/** Starts one check: a straight-on picture the resident must send within two minutes. Single use. */
 router.post('/challenge', (req, res) => {
   const r = me(req); const s = settingsFor(r);
   if (!s.face_check) throw bad('Face check-in is not turned on for your hostel');
   if (!store.profileOf(r.id)) throw bad('No face is registered for you yet. Ask the warden to register it.');
   if (failures(r.id) >= s.face_lock_after) throw new AppError(429, 'Too many failed face checks. Try again in 15 minutes, or ask the warden to mark you.');
   rateLimit(`face-challenge:${req.ctx.user.id}`, 12, 10);
-  const id = crypto.randomBytes(18).toString('base64url'); const steps = newSteps(s.face_steps, () => crypto.randomInt(1_000_000) / 1_000_000);
+  waitUntil(warmUp().catch(() => {})); // a fresh server loads the models while the person lines up their face
+  const id = crypto.randomBytes(18).toString('base64url'); const steps = newSteps();
   const expires = new Date(clock.now().getTime() + CHALLENGE_SECONDS * 1000).toISOString();
   db.insert('face_challenges', { id, user_id: req.ctx.user.id, resident_id: r.id, steps: JSON.stringify(steps), expires_at: expires, created_at: nowIso() });
   res.json({ id, steps, expires_at: expires });
