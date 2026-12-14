@@ -14,7 +14,7 @@ const everything = grant([...ACTIONS], ...Object.keys(MODULES));
 
 /** Roles created for every new vendor. Vendors can edit them or add their own. Limits are in paise (null = unlimited). */
 export const ROLE_TEMPLATES = [
-  { name: 'Vendor Admin', system: 1, level: 3, permissions: everything, approval_limit: null },
+  { name: 'Owner', system: 1, level: 3, permissions: everything, approval_limit: null },
   { name: 'Facility Manager', level: 2, permissions: { ...everything, users: ['view', 'create', 'edit'], audit: ['view', 'export'] }, approval_limit: 1000000 },
   {
     name: 'Warden', level: 1, approval_limit: 50000,

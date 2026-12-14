@@ -2,7 +2,7 @@ import { f, validate } from '../../../shared/fields.js';
 import { db } from './db.js';
 import { bad } from './util.js';
 
-const APPROVER = [{ value: 'none', label: 'No approval' }, { value: 'manager', label: 'Facility Manager' }, { value: 'owner', label: 'Vendor Admin' }];
+const APPROVER = [{ value: 'none', label: 'No approval' }, { value: 'manager', label: 'Facility Manager' }, { value: 'owner', label: 'Owner' }];
 export const DISCIPLINE_ACTIONS = ['verbal_warning', 'written_warning', 'fine', 'community_service', 'suspension', 'eviction'];
 export const MEALS = ['breakfast', 'lunch', 'snacks', 'dinner'];
 const cap = (s) => s.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());

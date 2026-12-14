@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS suggestion_votes (suggestion_id BIGINT NOT NULL REFER
 CREATE TABLE IF NOT EXISTS survey_invites (survey_id BIGINT NOT NULL REFERENCES surveys(id), user_id BIGINT NOT NULL REFERENCES users(id), context TEXT NOT NULL DEFAULT '', answered_at TEXT, PRIMARY KEY(survey_id, user_id, context));
 CREATE TABLE IF NOT EXISTS job_runs (job TEXT PRIMARY KEY, last_run TEXT, last_error TEXT);
 CREATE TABLE IF NOT EXISTS synced (client_id TEXT PRIMARY KEY, result TEXT, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS live_versions (vendor_id BIGINT PRIMARY KEY, v BIGINT NOT NULL);
 `;
 export const EXTRA_SQL = `
 CREATE UNIQUE INDEX IF NOT EXISTS ux_users_email ON users(email) WHERE portal IN ('staff','platform') AND email IS NOT NULL;

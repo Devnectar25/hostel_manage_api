@@ -3,12 +3,12 @@ import crypto from 'node:crypto';
 import { config } from '../config.js';
 import { f } from '../../../shared/fields.js';
 import { resource } from '../core/registry.js';
-import { db } from '../core/db.js';
+import { db, tx } from '../core/db.js';
 import { change, insert, load, transition } from '../core/engine.js';
-import { needLimit } from '../core/context.js';
+import { needLimit, systemContext } from '../core/context.js';
 import { getSettings } from '../core/settings.js';
 import { notify, parentUsers, residentUsers, staffWith } from '../core/notify.js';
-import { addDays, bad, clock, conflict, daysBetween, fieldError, fmtDate, notFound, nowIso, randomCode, rupees, sha, today } from '../core/util.js';
+import { AppError, addDays, bad, clock, conflict, daysBetween, fieldError, fmtDate, notFound, nowIso, randomCode, rupees, safeEqual, sha, today } from '../core/util.js';
 
 const PAY_MODES = ['upi', 'card', 'netbanking', 'wallet', 'cash', 'cheque', 'bank_transfer'];
 export const OFFLINE = ['cash', 'cheque', { value: 'bank_transfer', label: 'Bank transfer' }];
@@ -142,29 +142,91 @@ function drawAdvance(residentId, amount) {
   }
 }
 
-/* ---------- payment gateway (local test provider) ---------- */
-// To go live, implement createOrder/verify with the chosen gateway and remove the test checkout in the web app.
-export const gateway = { name: 'local-test', sign: (orderId, result) => sha(`gateway:${orderId}:${result}`) };
-export function createOrder(ctx, { residentId, amount, invoiceIds }) {
+/* ---------- payment gateway ---------- */
+// Razorpay when its keys are set (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET); otherwise a local test checkout that moves no money.
+export const gateway = { name: config.razorpay ? 'razorpay' : 'local-test', sign: (orderId, result) => sha(`gateway:${orderId}:${result}`) };
+const ONLINE = PAY_MODES.slice(0, 4);
+async function razorpay(method, path, body) {
+  const { keyId, keySecret } = config.razorpay;
+  let res;
+  try {
+    res = await fetch(`https://api.razorpay.com/v1${path}`, { method, headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15_000) });
+  } catch { throw new AppError(502, 'The payment service is not responding. Try again in a minute.'); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { console.error('Razorpay', method, path, res.status, data.error?.description); throw new AppError(502, 'The payment service refused the request. Try again or ask the office.'); }
+  return data;
+}
+export async function createOrder(ctx, { residentId, amount, invoiceIds }) {
   const r = residentInfo(residentId);
   if (!r || !ctx.residentIds.includes(r.id)) throw notFound('Resident not found');
   if (!Number.isInteger(amount) || amount < 100 || amount > 1e8) throw fieldError('amount', 'Enter an amount of at least ₹1');
   const own = invoiceIds?.length ? openInvoices(residentId, invoiceIds.map(Number)).map((i) => i.id) : null;
-  const id = `ord_${crypto.randomUUID()}`;
+  let id = `ord_${crypto.randomUUID()}`;
+  const vendor = db.get('SELECT name, brand_color FROM vendors WHERE id=?', ctx.vendorId);
+  if (config.razorpay) {
+    await settlePending(residentId); // a payment whose confirmation was lost is recorded before a new one starts
+    const o = await razorpay('POST', '/orders', { amount, currency: 'INR', receipt: id.slice(0, 40), notes: { resident: r.name, resident_id: String(r.id), vendor_id: String(ctx.vendorId) } });
+    id = o.id;
+  }
   db.insert('gateway_orders', { id, vendor_id: ctx.vendorId, resident_id: residentId, user_id: ctx.user.id, amount, invoice_ids: own, status: 'created', at: nowIso() });
-  return { id, amount, gateway: gateway.name, name: r.name };
+  return { id, amount, gateway: gateway.name, key: config.razorpay?.keyId ?? null, name: r.name, phone: r.phone ?? null, email: r.email ?? null, business: vendor?.name ?? 'Hostel', color: vendor?.brand_color ?? null };
 }
-export function confirmOrder(ctx, orderId, { mode, outcome }) {
+/** Records a paid order once, whoever gets there first (the browser, or the check for lost confirmations). */
+function recordOrder(ctx, o, { mode, reference }) {
+  return tx(() => {
+    if (!db.run("UPDATE gateway_orders SET status='paying' WHERE id=? AND status='created'", o.id).changes) return db.get('SELECT * FROM gateway_orders WHERE id=?', o.id);
+    const r = residentInfo(o.resident_id);
+    const p = recordPayment(ctx, { residentId: r.id, facilityId: r.facility_id, amount: Number(o.amount), mode, reference, invoiceIds: o.invoice_ids ? JSON.parse(o.invoice_ids) : undefined });
+    db.run("UPDATE gateway_orders SET status='paid', payment_id=? WHERE id=?", p.id, o.id);
+    return { status: 'paid', payment_id: p.id, number: p.number };
+  });
+}
+/** recordOrder gives the new payment, or the order row when someone else recorded it first. */
+const outcomeOf = (done) => (done.vendor_id === undefined ? done : done.status === 'paid' ? paidResult(done) : { status: 'pending' });
+const paidResult = (o) => ({ status: 'paid', payment_id: o.payment_id, number: o.payment_id ? db.val('SELECT number FROM payments WHERE id=?', o.payment_id) : undefined });
+/** Checks a Razorpay payment really belongs to this order and is complete, capturing it if it is only authorised. */
+async function settledPayment(o, paymentId) {
+  let pay = await razorpay('GET', `/payments/${encodeURIComponent(paymentId)}`);
+  if (pay.order_id !== o.id || Number(pay.amount) !== Number(o.amount) || pay.currency !== 'INR') throw bad('This payment does not match the order');
+  if (pay.status === 'authorized') pay = await razorpay('POST', `/payments/${encodeURIComponent(paymentId)}/capture`, { amount: Number(o.amount), currency: 'INR' });
+  return pay.status === 'captured' ? pay : null;
+}
+const modeOf = (pay) => (ONLINE.includes(pay.method) ? pay.method : pay.method === 'emi' || pay.method === 'cardless_emi' ? 'card' : 'wallet');
+export async function confirmOrder(ctx, orderId, body) {
   const o = db.get('SELECT * FROM gateway_orders WHERE id=?', orderId);
   if (!o || !ctx.residentIds.includes(o.resident_id)) throw notFound('Payment order not found');
-  if (o.status === 'paid') return { status: 'paid', payment_id: o.payment_id }; // repeated callbacks are harmless
-  if (o.status !== 'created') throw conflict('This payment has already failed. Start again.');
-  if (!PAY_MODES.slice(0, 4).includes(mode)) throw fieldError('mode', 'Choose a payment method');
-  if (outcome !== 'success') { db.run("UPDATE gateway_orders SET status='failed' WHERE id=?", orderId); return { status: 'failed' }; }
-  const r = residentInfo(o.resident_id);
-  const p = recordPayment(ctx, { residentId: r.id, facilityId: r.facility_id, amount: o.amount, mode, reference: `TEST-${randomCode(10)}`, invoiceIds: o.invoice_ids ? JSON.parse(o.invoice_ids) : undefined });
-  db.run("UPDATE gateway_orders SET status='paid', payment_id=? WHERE id=?", p.id, orderId);
-  return { status: 'paid', payment_id: p.id, number: p.number };
+  if (o.status === 'paid') return paidResult(o); // repeated callbacks are harmless
+  if (!config.razorpay || !o.id.startsWith('order_')) {
+    if (o.status !== 'created') throw conflict('This payment has already failed. Start again.');
+    const { mode, outcome } = body;
+    if (!ONLINE.includes(mode)) throw fieldError('mode', 'Choose a payment method');
+    if (outcome !== 'success') { db.run("UPDATE gateway_orders SET status='failed' WHERE id=?", orderId); return { status: 'failed' }; }
+    return outcomeOf(recordOrder(ctx, o, { mode, reference: `TEST-${randomCode(10)}` }));
+  }
+  // Razorpay: the checkout's signature proves the payment came from Razorpay for this order.
+  const paymentId = String(body.razorpay_payment_id ?? ''); const signature = String(body.razorpay_signature ?? '');
+  if (!paymentId || !signature) return { status: 'failed' }; // closed or failed: the order stays open, so a later success still counts
+  const expected = crypto.createHmac('sha256', config.razorpay.keySecret).update(`${o.id}|${paymentId}`).digest('hex');
+  if (!safeEqual(expected, signature)) throw bad('The payment could not be verified. If money was taken, it will be added automatically or refunded by the bank.');
+  const pay = await settledPayment(o, paymentId);
+  if (!pay) return { status: 'pending' };
+  return outcomeOf(recordOrder(ctx, o, { mode: modeOf(pay), reference: pay.id }));
+}
+/** Finds Razorpay orders that were paid but never confirmed by the browser (closed app, lost network) and records them. */
+export async function settlePending(residentId) {
+  if (!config.razorpay) return 0;
+  const since = new Date(clock.now() - 3 * 864e5).toISOString(); let n = 0;
+  const open = db.all(`SELECT * FROM gateway_orders WHERE status='created' AND left(id, 6)='order_' AND at>=? ${residentId ? 'AND resident_id=?' : ''} ORDER BY at LIMIT 50`, since, ...(residentId ? [residentId] : []));
+  for (const o of open) {
+    try {
+      const { items = [] } = await razorpay('GET', `/orders/${encodeURIComponent(o.id)}/payments`);
+      const found = items.find((p) => p.status === 'captured') ?? items.find((p) => p.status === 'authorized');
+      if (!found) continue;
+      const pay = await settledPayment(o, found.id); if (!pay) continue;
+      if (recordOrder(systemContext(o.vendor_id), o, { mode: modeOf(pay), reference: pay.id }).vendor_id === undefined) n++;
+    } catch (e) { console.error('Could not check payment order', o.id, e.message); }
+  }
+  return n;
 }
 
 /* ---------- statement ---------- */

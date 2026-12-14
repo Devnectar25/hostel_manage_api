@@ -40,7 +40,7 @@ resource('notices', {
   present(row, ctx) { if (isClient(ctx)) { const r = db.get('SELECT read_at, ack_at FROM notice_receipts WHERE notice_id=? AND user_id=?', row.id, ctx.user.id); row.read = Boolean(r?.read_at); row.acknowledged = Boolean(r?.ack_at); row.expired = Boolean(row.expires_on && row.expires_on < today()); } },
   hooks: {
     before(ctx, d, prev) {
-      const m = { ...prev, ...d }; if (m.audience.type === 'vendor' && !ctx.owner) throw fieldError('audience', 'Only the Vendor Admin can send to all facilities'); if (m.audience.type === 'vendor') d.facility_id = null; else if (!m.facility_id && m.audience.type === 'facility') throw fieldError('facility_id', 'Select a facility, or send to all facilities');
+      const m = { ...prev, ...d }; if (m.audience.type === 'vendor' && !ctx.owner) throw fieldError('audience', 'Only the owner can send to all facilities'); if (m.audience.type === 'vendor') d.facility_id = null; else if (!m.facility_id && m.audience.type === 'facility') throw fieldError('facility_id', 'Select a facility, or send to all facilities');
       const publish_at = m.publish_at ?? nowIso(); if (m.expires_on && m.expires_on < dateOf(publish_at)) throw fieldError('expires_on', 'Expiry must be after the publish date'); return { publish_at, status: 'scheduled' };
     },
     created: (ctx, n) => { if (n.publish_at <= nowIso()) publish(ctx, n); }, updated: (ctx, n) => { if (n.publish_at <= nowIso()) publish(ctx, n); },
