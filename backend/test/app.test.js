@@ -410,6 +410,15 @@ test('mobile boxes keep at most 10 digits and drop +91 or a leading 0', () => {
   for (const [typed, kept] of [['4569876875433223546', '4569876875'], ['+91 98765 43210', '9876543210'], ['919876543210', '9876543210'], ['09876543210', '9876543210'], ['98a7-65', '98765'], ['9198765432', '9198765432']]) assert.equal(phoneInput(typed), kept, typed);
 });
 
+test('the owner name and the organisation contact person stay the same', async () => {
+  const name = (await U.admin.get('/me')).user.name; const contact = db.val('SELECT contact_name FROM vendors WHERE id=?', S.vendor);
+  db.run('UPDATE vendors SET contact_name=? WHERE id=?', 'Someone Else', S.vendor); // names that already differ
+  await U.admin.patch(`/r/vendors/${S.vendor}`, { contact_name: 'Raj Mali' }); assert.equal((await U.admin.get('/me')).user.name, 'Raj Mali');
+  await U.admin.put('/me/name', { name: 'Meenal Rao' }); assert.equal(db.val('SELECT contact_name FROM vendors WHERE id=?', S.vendor), 'Meenal Rao');
+  assert.equal((await U.manager.get('/me')).user.name === 'Meenal Rao', false); // only the owner's login follows
+  await U.admin.put('/me/name', { name }); db.run('UPDATE vendors SET contact_name=? WHERE id=?', contact, S.vendor);
+});
+
 test('residents can be found by their room and bed', async () => {
   const p = await checkedIn(); const bed = db.get('SELECT b.code, r.number FROM residents x JOIN beds b ON b.id=x.bed_id JOIN rooms r ON r.id=b.room_id WHERE x.id=?', p.id); const ids = async (q) => (await U.admin.get(`/options/residents?q=${encodeURIComponent(q)}`)).map((o) => o.value);
   assert.ok((await ids(bed.number)).includes(p.id)); assert.ok((await U.admin.get(`/r/residents?q=${encodeURIComponent(bed.number)}`)).rows.some((r) => r.id === p.id)); assert.ok(!(await ids('no such room')).includes(p.id));

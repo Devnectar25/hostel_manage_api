@@ -10,6 +10,9 @@ import { bad, conflict, fieldError, forbidden } from '../core/util.js';
 import { DEFAULT_HEADS } from './billing-defaults.js';
 import { DEFAULT_FINES } from './charges.js';
 
+/** The organisation's owner logins: staff with its built-in Owner role. */
+export const ownerLogins = (vendorId) => db.all("SELECT u.id, u.name FROM users u JOIN roles r ON r.id=u.role_id WHERE u.vendor_id=? AND u.portal='staff' AND r.vendor_id=? AND r.system=1", vendorId, vendorId);
+
 export const GST_RE = '^\\d{2}[A-Z]{5}\\d{4}[A-Z][A-Z\\d]Z[A-Z\\d]$';
 /** Setup lists that can be copied between facilities: which columns identify a record, and whether the copy replaces an existing one. */
 const COPIES = {
@@ -39,7 +42,7 @@ resource('vendors', {
   fields: {
     name: f.text('Business name', { required: true, list: true }), legal_name: f.text('Legal name'), contact_name: f.text('Contact person', { required: true, list: true }),
     email: f.email('Email', { required: true, list: true }), phone: f.phone('Phone', { required: true, list: true }),
-    logo: f.file('Logo'), brand_color: f.color('Brand colour', { default: '#34b3ea' }),
+    logo: f.file('Logo'), brand_color: f.color('Brand colour', { default: '#35aedd' }),
     plan: f.select('Subscription plan', ['trial', 'standard', 'premium'], { default: 'trial', list: true, filter: true }),
     subscription_until: f.date('Subscription valid until', { list: true }), max_facilities: f.number('Facility limit', { min: 1, integer: true, default: 5 }),
     status: f.select('Status', ['active', 'suspended'], { default: 'active', list: true, filter: true }),
@@ -58,10 +61,12 @@ resource('vendors', {
       if (db.get("SELECT 1 x FROM users WHERE email=? AND portal IN ('staff','platform')", data.admin_email)) throw fieldError('admin_email', 'This email already has an account');
       insert(vctx, 'users', { name: data.admin_name, email: data.admin_email, password_hash: checkNewPassword(data.admin_password), portal: 'staff', role_id: adminRole, status: 'active' });
     },
-    // The contact person is the owner: renaming them renames the owner's login that still carries the old name.
+    // The contact person is the owner: their name and the owner's login name are kept the same. Saving the organisation
+    // renames the owner's login (with several owner logins, only the one still carrying the old contact name).
     updated(ctx, vendor, prev) {
-      if (!vendor.contact_name || vendor.contact_name === prev.contact_name) return;
-      db.run("UPDATE users SET name=? WHERE vendor_id=? AND name=? AND portal='staff' AND role_id IN (SELECT id FROM roles WHERE vendor_id=? AND system=1)", vendor.contact_name, vendor.id, prev.contact_name, vendor.id);
+      const name = vendor.contact_name?.trim(); if (!name) return;
+      const owners = ownerLogins(vendor.id); const rename = owners.length === 1 ? owners : owners.filter((o) => o.name === prev.contact_name);
+      for (const o of rename) if (o.name !== name) db.run('UPDATE users SET name=? WHERE id=?', name, o.id);
     },
   },
 });
