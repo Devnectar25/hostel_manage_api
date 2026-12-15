@@ -15,7 +15,7 @@ import { CHANNELS, EVENTS, ruleFor } from './core/notify.js';
 import { readFile, saveFile } from './core/files.js';
 import { cell, importRows, importTemplate, letter, render, rs } from './core/documents.js';
 import { AppError, addDays, addMonths, bad, clock, fieldError, fmtDate, forbidden, notFound, nowIso, safeEqual, sha, today } from './core/util.js';
-import './modules/setup.js';
+import { ownerLogins } from './modules/setup.js';
 import { advanceOf, balanceOf, confirmOrder, createOrder, receiptSign, residentInfo, statement } from './modules/billing.js';
 import { renameParents, requestRulesOtp, runRecurring, settlementPreview } from './modules/residents.js';
 import { distance, mark } from './modules/operations.js';
@@ -178,7 +178,12 @@ api.put('/me/name', (req, res) => {
   if (!['staff', 'platform'].includes(req.ctx.portal) || req.ctx.support) throw forbidden();
   const name = String(req.body.name ?? '').trim().replace(/\s+/g, ' ');
   if (name.length < 2 || name.length > 80) throw fieldError('name', 'Enter your name (2 to 80 characters)');
-  tx(() => { db.update('users', req.ctx.user.id, { name }); audit(req.ctx, 'name change', 'users', req.ctx.user.id); });
+  tx(() => {
+    const old = req.ctx.user.name; db.update('users', req.ctx.user.id, { name }); audit(req.ctx, 'name change', 'users', req.ctx.user.id);
+    // The owner is the organisation's contact person, so that name follows (see vendors in modules/setup.js).
+    const v = req.ctx.owner && req.ctx.vendorId && db.get('SELECT contact_name FROM vendors WHERE id=?', req.ctx.vendorId);
+    if (v && (ownerLogins(req.ctx.vendorId).length === 1 || v.contact_name === old)) db.run('UPDATE vendors SET contact_name=?, updated_at=? WHERE id=?', name, nowIso(), req.ctx.vendorId);
+  });
   res.json({ ok: true, name });
 });
 api.post('/me/password', (req, res) => {
