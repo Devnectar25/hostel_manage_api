@@ -6,21 +6,24 @@ import { config } from './config.js';
 import { db, tx } from './core/db.js';
 import { hydrate, resources, syncSchema } from './core/registry.js';
 import { EXTRA_SQL, SYSTEM_SQL } from './core/system-tables.sql.js';
-import { IN, audit, buildContext, can, isClient, need, systemContext } from './core/context.js';
-import { ACTIONS, MODULES } from './core/permissions.js';
+import { IN, audit, buildContext, can, isClient, need, needPlatform, platformCan, systemContext } from './core/context.js';
+import { ACTIONS, MODULES, PLATFORM_ROLES } from './core/permissions.js';
+import { humanize } from '../../shared/fields.js';
 import * as engine from './core/engine.js';
 import * as auth from './core/auth.js';
 import { SETTINGS, clearSettings, getSettings, saveSettings, settingsView } from './core/settings.js';
 import { CHANNELS, EVENTS, ruleFor } from './core/notify.js';
 import { readFile, saveFile } from './core/files.js';
-import { cell, importRows, importTemplate, letter, render, rs } from './core/documents.js';
-import { AppError, addDays, addMonths, bad, clock, fieldError, fmtDate, forbidden, notFound, nowIso, safeEqual, sha, today } from './core/util.js';
-import { ownerLogins } from './modules/setup.js';
+import { cell, importRows, importTemplate, letter, render, rs, visitorPassPdf } from './core/documents.js';
+import { AppError, addDays, addMonths, bad, clock, conflict, fieldError, fmtDate, fmtDateTime, forbidden, notFound, nowIso, safeEqual, sha, timeOf, today } from './core/util.js';
+import { buildLayout, facilityStaff, ownerLogins, setFacilityStaff } from './modules/setup.js';
 import { advanceOf, balanceOf, confirmOrder, createOrder, receiptSign, residentInfo, statement } from './modules/billing.js';
 import { renameParents, requestRulesOtp, runRecurring, settlementPreview } from './modules/residents.js';
 import { distance, mark } from './modules/operations.js';
-import { guestRoomFree, logResident, publicPass, readResidentQr, residentQr, scan, slots } from './modules/gate.js';
+import { breakBlock, breakWindow, gateHours, guestRoomFree, logResident, publicPass, readResidentQr, residentQr, scan, slots } from './modules/gate.js';
 import './modules/charges.js';
+import './modules/cameras.js';
+import { addTeamMember, changeTeamMember, platformActivity, platformOverview, setupPlans, teamList } from './modules/platform.js';
 import { acceptNotice, answerSurvey, headcount, menuFor, myNotices, mySurveys, noticeReceipts, readNotice, surveyResults } from './modules/community.js';
 import * as reports from './modules/reports.js';
 import { waitUntil } from '@vercel/functions';
@@ -29,12 +32,39 @@ import { router as faceRoutes, useVerification } from './face/routes.js';
 import { profileOf as faceProfileOf } from './face/store.js';
 
 syncSchema(SYSTEM_SQL + EXTRA_SQL);
-// The default brand colour changed: vendors still on the old default (never customised) move to the new one.
-db.run("UPDATE vendors SET brand_color='#34b3ea' WHERE brand_color IS NULL OR lower(brand_color)='#1557c7'");
+// The default brand colour is royal blue again: vendors still on one of the cyan defaults (never customised) move back to it.
+db.run("UPDATE vendors SET brand_color='#1557c7' WHERE brand_color IS NULL OR lower(brand_color) IN ('#34b3ea','#35aedd')");
 // The top role was called "Vendor Admin"; it is now "Owner".
 db.run("UPDATE roles SET name='Owner' WHERE system=1 AND name='Vendor Admin'");
 // Parents named after a child pick up the child's current name.
 renameParents();
+// Breaks are new: roles that already handle visitors at the gate get the same rights for breaks, once. An admin who later
+// takes the rights away keeps that choice, because this does not run again.
+if (!db.val("SELECT value FROM sequences WHERE key='migrated:breaks'")) {
+  tx(() => {
+    for (const r of db.all('SELECT id, permissions FROM roles WHERE COALESCE(system,0)=0')) {
+      const p = typeof r.permissions === 'string' ? JSON.parse(r.permissions || '{}') : { ...(r.permissions ?? {}) };
+      if (!p.breaks && p.visitors?.length) { p.breaks = p.visitors.filter((a) => ACTIONS.includes(a)); db.run('UPDATE roles SET permissions=? WHERE id=?', JSON.stringify(p), r.id); }
+    }
+    db.run("INSERT INTO sequences (key, value) VALUES ('migrated:breaks', 1) ON CONFLICT (key) DO NOTHING");
+  });
+}
+// Cameras are new: roles that run a facility can set them up, and wardens and gate staff can watch them. Once only, like breaks.
+if (!db.val("SELECT value FROM sequences WHERE key='migrated:cameras'")) {
+  tx(() => {
+    for (const r of db.all('SELECT id, permissions FROM roles WHERE COALESCE(system,0)=0')) {
+      const p = typeof r.permissions === 'string' ? JSON.parse(r.permissions || '{}') : { ...(r.permissions ?? {}) };
+      if (p.cameras) continue;
+      if (p.facilities?.includes('edit')) p.cameras = ['view', 'create', 'edit', 'delete', 'export'];
+      else if (p.visitors?.includes('edit') || p.attendance?.includes('approve')) p.cameras = ['view'];
+      else continue;
+      db.run('UPDATE roles SET permissions=? WHERE id=?', JSON.stringify(p), r.id);
+    }
+    db.run("INSERT INTO sequences (key, value) VALUES ('migrated:cameras', 1) ON CONFLICT (key) DO NOTHING");
+  });
+}
+// Subscription plans: the default ones on a new database, and customers saved before plans existed linked to theirs.
+tx(() => setupPlans());
 // A new database has no one who can sign in: create the platform owner from OWNER_EMAIL and OWNER_PASSWORD.
 if (process.env.OWNER_EMAIL && process.env.OWNER_PASSWORD && !db.val('SELECT COUNT(*) FROM users')) {
   const now = nowIso();
@@ -46,6 +76,11 @@ export const app = express();
 app.disable('x-powered-by');
 // Vercel replaces X-Forwarded-For with the caller's address, so the whole chain can be trusted there.
 if (config.production) app.set('trust proxy', process.env.VERCEL ? true : 1);
+// Settings that are unsafe on a live site are reported in the logs at every start.
+if (config.production) {
+  if (process.env.VERCEL && !process.env.CRON_SECRET) console.warn('Security: CRON_SECRET is not set, so anyone can call /api/cron. Set it in the Vercel project settings.');
+  if (config.showOtp) console.warn('Security: SHOW_OTP_ON_SCREEN=true shows sign-in codes on screen. Anyone who knows a mobile number can sign in as that person. Turn it off on a live site.');
+}
 const api = express.Router();
 
 /* ---------- middleware ---------- */
@@ -63,7 +98,10 @@ if (process.env.VERCEL) {
   app.use((req, res, next) => { res.on('finish', () => { const p = tickSoon(); if (p) waitUntil(p); }); next(); });
   api.get('/cron', async (req, res) => {
     if (process.env.CRON_SECRET && req.get('authorization') !== `Bearer ${process.env.CRON_SECRET}`) return res.status(401).json({ error: 'Not allowed' });
-    await tick(); res.json({ ok: true });
+    // Without CRON_SECRET anyone can call this, so it then runs jobs no more often than ordinary requests already do
+    // (once a minute, only those that are due). With the secret, Vercel Cron runs every due job at once.
+    if (process.env.CRON_SECRET) await tick(); else { const p = tickSoon(); if (p) await p; }
+    res.json({ ok: true });
   });
 }
 // Devices authenticate with an API key, so they are handled before the browser checks.
@@ -92,7 +130,8 @@ const finish = (req, res, user) => { const s = auth.createSession(user); setCook
 api.post('/auth/otp/request', (req, res) => {
   const phone = String(req.body.phone ?? '').replace(/\D/g, '').slice(-10);
   if (!/^[6-9]\d{9}$/.test(phone)) throw fieldError('phone', 'Enter a 10-digit mobile number');
-  auth.rateLimit(`otp:${phone}`, 5, 15); auth.rateLimit(`otp-ip:${ip(req)}`, 60, 15);
+  // Per network the limit is high: a whole hostel often shares one connection. The per-phone limit stops guessing.
+  auth.rateLimit(`otp:${phone}`, 5, 15); auth.rateLimit(`otp-ip:${ip(req)}`, 300, 15);
   // Say at once when no account uses the number, so nobody waits for a code that will never come.
   // The rate limits above keep this from being used to test many numbers.
   if (!auth.otpAccounts(phone).length) throw fieldError('phone', 'No account uses this number. Check it, or ask your hostel office to add you.');
@@ -107,9 +146,9 @@ api.post('/auth/otp/verify', (req, res) => {
   return res.json({ choose: accounts, ticket: auth.makeTicket('choose', accounts.map((a) => a.id)) });
 });
 api.post('/auth/otp/choose', (req, res) => { const ids = auth.readTicket('choose', req.body.ticket); if (!ids.includes(req.body.user_id)) throw forbidden(); finish(req, res, db.get('SELECT * FROM users WHERE id=?', req.body.user_id)); });
-api.post('/auth/login', (req, res) => {
-  auth.rateLimit(`login-ip:${ip(req)}`, 100, 15);
-  const user = auth.passwordLogin(req.body.email, req.body.password);
+api.post('/auth/login', async (req, res) => {
+  auth.rateLimit(`login-ip:${ip(req)}`, 300, 15);
+  const user = await auth.passwordLogin(req.body.email, req.body.password);
   if (user.totp_on) return res.json({ need_code: true, ticket: auth.makeTicket('2fa', user.id) });
   return finish(req, res, user);
 });
@@ -133,16 +172,26 @@ api.post('/auth/logout', (req, res) => { auth.endSession(cookie(req)); res.clear
 /* ---------- signed-in requests ---------- */
 api.use((req, res, next) => {
   const s = auth.readSession(cookie(req)); if (!s) return next(new AppError(401, 'Please sign in'));
-  req.session = s.session; req.ctx = buildContext(s.user, { facility: req.get('x-facility') || req.query.facility, ip: ip(req), vendorOverride: s.session.vendor_override });
+  req.session = s.session; req.ctx = buildContext(s.user, { facility: req.get('x-facility') || req.query.facility, ip: ip(req), vendorOverride: s.session.vendor_override, plan: s.plan });
   return next();
 });
 // Live updates: every saved change moves the vendor's counter, so all open screens on every device reload within seconds.
 // Vendor 0 is the platform itself (plans, vendors), which every screen watches.
+/**
+ * Whose screens a saved change should reload. A customer's change reloads that customer's screens. The platform team's
+ * changes reload every customer only for subscription plans (they change what everyone may use); an edit to one
+ * customer reloads that customer; team and support changes reload no customer.
+ */
+function liveTarget(req) {
+  if (req.ctx.portal !== 'platform') return req.ctx.vendorId ?? 0;
+  if (/^\/r\/plans\b/.test(req.path)) return 0;
+  const vendor = /^\/r\/vendors\/(\d+)/.exec(req.path); return vendor ? Number(vendor[1]) : null;
+}
 const bumpLive = (vendorId) => db.run('INSERT INTO live_versions VALUES (?,1) ON CONFLICT (vendor_id) DO UPDATE SET v=live_versions.v+1', vendorId ?? 0);
 api.use((req, res, next) => {
   if (req.method === 'GET' || req.path === '/pay/order') return next();
   const send = res.json.bind(res);
-  res.json = (body) => { if (res.statusCode < 400) { try { bumpLive(req.ctx.vendorId); } catch (e) { console.error('Live update counter', e.message); } } return send(body); };
+  res.json = (body) => { if (res.statusCode < 400) { try { const v = liveTarget(req); if (v !== null) bumpLive(v); } catch (e) { console.error('Live update counter', e.message); } } return send(body); };
   return next();
 });
 // When a subscription ends, staff can still look things up, export and handle emergencies, but not change other records. Residents are not affected.
@@ -160,7 +209,8 @@ const who = (id) => { const r = residentInfo(id); return { id: r.id, name: r.nam
 api.get('/me', (req, res) => {
   const { ctx } = req; const { user } = ctx; const vendor = ctx.vendorId && db.get('SELECT id, name, logo, brand_color, subscription_until FROM vendors WHERE id=?', ctx.vendorId); if (vendor && ctx.portal !== 'staff') delete vendor.subscription_until;
   res.json({
-    user: { id: user.id, name: user.name, email: user.email, phone: user.phone, photo: user.photo ?? null, two_factor: Boolean(user.totp_on) }, portal: ctx.portal, role: ctx.roleName, home: ctx.home ?? null, owner: Boolean(ctx.owner), level: ctx.level, support: Boolean(ctx.support), permissions: ctx.perms, vendor,
+    user: { id: user.id, name: user.name, email: user.email, phone: user.phone, photo: user.photo ?? null, two_factor: Boolean(user.totp_on) }, portal: ctx.portal, role: ctx.roleName, home: ctx.home ?? null, owner: Boolean(ctx.owner), level: ctx.level, support: Boolean(ctx.support), permissions: ctx.perms, vendor, plan_modules: ctx.planModules ?? null,
+    platform: ctx.portal === 'platform' ? { role: ctx.platformRole, label: PLATFORM_ROLES[ctx.platformRole].label, can: [...ctx.platformCan] } : null,
     facilities: db.all(`SELECT id, name, type, status, logo FROM facilities WHERE id ${IN} ORDER BY name`, JSON.stringify(ctx.facilityIds)), residents: isClient(ctx) ? ctx.residentIds.map(who) : [], consent: isClient(ctx) ? Boolean(user.consent_at) : true, test_mode: !config.production,
   });
 });
@@ -186,9 +236,9 @@ api.put('/me/name', (req, res) => {
   });
   res.json({ ok: true, name });
 });
-api.post('/me/password', (req, res) => {
+api.post('/me/password', async (req, res) => {
   const u = req.ctx.user; if (!u.password_hash) throw bad('This account signs in with a mobile code');
-  if (!auth.passwordLogin(u.email, req.body.current)) throw forbidden(); db.update('users', u.id, { password_hash: auth.checkNewPassword(req.body.password) }); auth.endUserSessions(u.id); setCookie(res, auth.createSession(u)); audit(req.ctx, 'password change', 'users', u.id); res.json({ ok: true });
+  if (!(await auth.passwordLogin(u.email, req.body.current))) throw forbidden(); db.update('users', u.id, { password_hash: auth.checkNewPassword(req.body.password) }); auth.endUserSessions(u.id); setCookie(res, auth.createSession(u)); audit(req.ctx, 'password change', 'users', u.id); res.json({ ok: true });
 });
 api.post('/me/2fa/setup', async (req, res) => {
   if (!req.ctx.user.password_hash) throw bad('This account signs in with a mobile code'); if (req.ctx.user.totp_on) throw bad('Two-factor sign-in is already on');
@@ -203,7 +253,20 @@ api.post('/me/2fa', (req, res) => {
 /* ---------- generic resources ---------- */
 api.get('/r/:resource', (req, res) => res.json(engine.list(req.ctx, resource(req), req.query)));
 api.post('/r/:resource', (req, res) => res.status(201).json(engine.create(req.ctx, resource(req), req.body)));
-api.get('/options/:resource', (req, res) => res.json(engine.options(req.ctx, resource(req), req.query)));
+api.get('/options/:resource', (req, res) => {
+  const rows = engine.options(req.ctx, resource(req), req.query);
+  // The break form's resident list: residents who cannot take a break now come with the reason and cannot be picked.
+  if (req.params.resource === 'residents' && req.query.for === 'break' && !isClient(req.ctx)) {
+    const windows = new Map();
+    for (const o of rows) {
+      const r = residentInfo(o.value); if (!r) continue;
+      if (!windows.has(r.facility_id)) windows.set(r.facility_id, breakWindow(req.ctx.vendorId, r.facility_id));
+      const win = windows.get(r.facility_id); const b = win.ok ? breakBlock(req.ctx, r) : { why: win.why };
+      if (b.why) o.why = b.why; else o.max = Math.min(win.max, b.rest);
+    }
+  }
+  res.json(rows);
+});
 /** Exports are complete or refused, never cut short without saying so. */
 const MAX_ROWS = 50000; const notTooMany = (n) => { if (n > MAX_ROWS) throw bad(`This list has ${n.toLocaleString('en-IN')} rows. Filter it to ${MAX_ROWS.toLocaleString('en-IN')} or fewer to export.`); };
 const download = (res, name, out) => res.set({ 'Content-Type': out.type, 'Content-Disposition': `attachment; filename="${name.replace(/[^\w.-]+/g, '-')}.${out.ext}"` }).send(out.data);
@@ -290,6 +353,42 @@ api.get('/invoices/:id/pdf', async (req, res) => {
     table: { cols: [{ label: 'Description', w: 0.44 }, { label: 'SAC', w: 0.12 }, { label: 'Amount', w: 0.16, right: true }, { label: 'GST %', w: 0.1, right: true }, { label: 'Total', w: 0.18, right: true }], rows: i.lines.map((l) => [l.description, l.sac ?? '', rs(l.amount), `${l.tax_percent}%`, rs(l.amount + l.tax)]) },
     totals: [['Subtotal', rs(i.subtotal)], ...(i.cgst || i.sgst ? [['CGST', rs(i.cgst)], ['SGST', rs(i.sgst)]] : []), ['Total', rs(i.total), true], ...(credited ? [['Credit notes', rs(-credited)]] : []), ['Paid', rs(i.paid)], ['Balance due', rs(Math.max(i.total - credited - i.paid, 0)), true]], notes: 'This is a computer-generated invoice and does not need a signature.' }));
 });
+/* Pass slips for the 2-inch thermal printer. Only these three passes print, only for staff who can open the record,
+ * and only while the pass is still in use. The slip carries the pass code and a few words to recognise the person:
+ * no phone numbers or ID details. */
+const SLIPS = {
+  visitors: { prefix: 'VS-', label: 'VISITOR PASS', live: ['approved', 'expected', 'waiting', 'inside'], lines: (v) => [v.kind === 'service' ? ['Host', v.host_id__label] : ['Visiting', v.resident_id__label], ['Date', fmtDate(v.visit_date)], v.in_at && ['In at', fmtDateTime(v.in_at)], v.due_out && ['Leave by', fmtDateTime(v.due_out)]], name: (v) => v.name },
+  leaves: { prefix: 'LV-', label: 'LEAVE PASS', live: ['approved', 'out'], lines: (l) => [['Type', humanize(l.type)], ['From', fmtDateTime(l.from_at)], ['Until', fmtDateTime(l.to_at)]], name: (l) => l.resident_id__label },
+  breaks: { prefix: 'BR-', label: 'BREAK PASS', live: ['out'], lines: (b) => [['Reason', b.reason], ['Out at', fmtDateTime(b.out_at)], ['Back by', fmtDateTime(b.due_back)]], name: (b) => b.resident_id__label },
+};
+/** The building of a facility in one step: blocks, floors and rooms with beds (the step after creating a facility). */
+api.post('/facilities/:id/layout', staffOnly, (req, res) => {
+  const id = Number(req.params.id); need(req.ctx, 'facilities', 'create');
+  if (!req.ctx.facilityIds.includes(id) || !db.get("SELECT 1 x FROM facilities WHERE id=? AND vendor_id=? AND status='active'", id, req.ctx.vendorId)) throw notFound('Facility not found');
+  res.status(201).json(tx(() => buildLayout({ ...req.ctx, active: [id] }, id, req.body)));
+});
+/** Who works in a facility: listed and set together, as the last step after creating it. */
+const staffFacility = (req) => {
+  const id = Number(req.params.id); need(req.ctx, 'users', req.method === 'GET' ? 'view' : 'edit');
+  if (!req.ctx.facilityIds.includes(id) || !db.get('SELECT 1 x FROM facilities WHERE id=? AND vendor_id=?', id, req.ctx.vendorId)) throw notFound('Facility not found');
+  return id;
+};
+api.get('/facilities/:id/staff', staffOnly, (req, res) => res.json(facilityStaff(req.ctx, staffFacility(req))));
+api.put('/facilities/:id/staff', staffOnly, (req, res) => { const id = staffFacility(req); res.json(tx(() => setFacilityStaff(req.ctx, id, req.body?.user_ids))); });
+api.get('/slips/:kind/:id', staffOnly, (req, res) => {
+  const slip = Object.hasOwn(SLIPS, req.params.kind) && SLIPS[req.params.kind]; if (!slip) throw notFound('Nothing to print here');
+  const row = engine.read(req.ctx, resources[req.params.kind], req.params.id); // checks the right to view it and its facility
+  const code = db.val(`SELECT code FROM ${req.params.kind} WHERE id=?`, row.id);
+  if (!code || !slip.live.includes(row.status)) throw conflict('This pass is not in use, so it cannot be printed');
+  const place = db.get('SELECT f.name facility, v.name org FROM facilities f JOIN vendors v ON v.id=f.vendor_id WHERE f.id=?', row.facility_id);
+  res.json({ kind: req.params.kind, id: row.id, label: slip.label, code: slip.prefix + code, org: place.org, facility: place.facility, name: slip.name(row), lines: slip.lines(row).filter((x) => x && x[1]) });
+});
+// Printable visitor pass with the QR code the guard scans when the visitor leaves.
+api.get('/visitors/:id/pass.pdf', async (req, res) => {
+  const v = engine.read(req.ctx, resources.visitors, req.params.id); if (!v.pass_code) throw notFound('This visitor has no pass');
+  let photo = null; if (v.photo) { try { photo = readFile(req.ctx, v.photo).data; } catch { photo = null; } }
+  pdf(res, `visitor-pass-${v.pass_code}`, await visitorPassPdf({ ...(await brand(req.ctx, v.facility_id)), v, photo, qr: await QRCode.toBuffer(v.pass_code, { margin: 1, width: 512 }) }));
+});
 api.get('/payments/:id/pdf', (req, res) => receiptPdf(req.ctx, req.params.id, res));
 async function receiptPdf(ctx, id, res) {
   const d = resources.payments; if (!engine.access(d, ctx, 'view')) throw forbidden(); const p = hydrate(d, engine.find(ctx, d, id)); const rows = db.all('SELECT i.number, a.amount FROM allocations a JOIN invoices i ON i.id=a.invoice_id WHERE a.payment_id=?', p.id); const used = rows.reduce((s, r) => s + r.amount, 0);
@@ -353,6 +452,11 @@ function devicePunch(req) {
 }
 
 /* ---------- gate console ---------- */
+/** What the gate allows right now, per facility in view: gate hours, visiting hours and breaks. The app hides what is closed. */
+api.get('/gate/now', staffOnly, (req, res) => res.json(Object.fromEntries(req.ctx.active.map((id) => {
+  const v = getSettings(req.ctx.vendorId, id, 'visitors'); const t = timeOf(clock.now()); const gate = gateHours(req.ctx.vendorId, id);
+  return [id, { gate, visiting: { from: v.from, to: v.to, open: !gate.shut && t >= v.from && t <= v.to }, breaks: breakWindow(req.ctx.vendorId, id) }];
+}))));
 api.post('/gate/scan', staffOnly, (req, res) => { const c = req.ctx; if (!can(c, 'visitors', 'edit') && !can(c, 'leave', 'edit')) throw forbidden(); const s = scan(c, req.body.code); if (s.kind === 'resident') { need(c, 'attendance', 'edit'); return res.json(s); } const d = resources[s.kind]; return res.json({ ...s, title: d.title, record: engine.read(c, d, s.id) }); });
 api.post('/gate/log', staffOnly, (req, res) => { need(req.ctx, 'attendance', 'edit'); res.json(tx(() => logResident(req.ctx, Number(req.body.resident_id), req.body.direction))); });
 /** Replays entries saved while the gate app was offline. Each entry runs once, at the time it was recorded (NFR-07). */
@@ -373,12 +477,17 @@ api.post('/gate/sync', staffOnly, (req, res) => {
  */
 api.get('/changes', (req, res) => {
   const c = req.ctx; const ids = JSON.stringify(c.facilityIds ?? []);
-  const at = c.vendorId ? db.val(`SELECT MAX(at) FROM audit_log WHERE vendor_id=? AND (facility_id IS NULL OR facility_id ${IN})`, c.vendorId, ids) : db.val('SELECT MAX(at) FROM audit_log');
-  const note = db.val('SELECT MAX(id) FROM notifications WHERE user_id=?', c.user.id);
-  // The platform team can rename or rebrand a vendor; that is audited without the vendor's id, so watch the vendor row too.
-  const brand = c.vendorId ? db.val('SELECT updated_at FROM vendors WHERE id=?', c.vendorId) : null;
-  const saved = db.all('SELECT vendor_id, v FROM live_versions WHERE vendor_id IN (?, 0)', c.vendorId ?? 0).map((r) => `${r.vendor_id}:${r.v}`).sort().join(',');
-  res.set('Cache-Control', 'no-store').json({ v: `${at ?? ''}|${note ?? 0}|${brand ?? ''}|${saved}` });
+  // One query: every open screen asks this every few seconds. The platform team can rename or rebrand a vendor, which
+  // is audited without the vendor's id, so the vendor row is watched too.
+  const r = db.get(`SELECT ${c.vendorId ? `(SELECT MAX(at) FROM audit_log WHERE vendor_id=? AND (facility_id IS NULL OR facility_id ${IN}))` : '(SELECT MAX(at) FROM audit_log)'} AS at,
+    (SELECT MAX(id) FROM notifications WHERE user_id=?) AS note, (SELECT updated_at FROM vendors WHERE id=?) AS brand,
+    (SELECT string_agg(vendor_id::text || ':' || v::text, ',' ORDER BY vendor_id) FROM live_versions WHERE vendor_id IN (?, 0)) AS saved,
+    GREATEST((SELECT updated_at FROM users WHERE id=?), (SELECT updated_at FROM roles WHERE id=?), (SELECT p.updated_at FROM vendors v JOIN plans p ON p.id=v.plan_id WHERE v.id=?),
+      (SELECT MAX(updated_at) FROM facilities WHERE vendor_id=?), (SELECT MAX(updated_at) FROM residents WHERE id ${IN}), (SELECT MAX(updated_at) FROM allotments WHERE resident_id ${IN})) AS me`,
+  ...(c.vendorId ? [c.vendorId, ids] : []), c.user.id, c.vendorId ?? 0, c.vendorId ?? 0, c.user.id, c.roleId ?? 0, c.vendorId ?? 0, c.vendorId ?? 0, JSON.stringify(c.residentIds), JSON.stringify(c.residentIds));
+  // `me` moves only when what /me shows may have changed (the login, role, plan, facilities, the resident and their
+  // room), so open apps reload the account only then, and not on every change in the hostel.
+  res.set('Cache-Control', 'no-store').json({ v: `${r.at ?? ''}|${r.note ?? 0}|${r.brand ?? ''}|${r.saved ?? ''}`, me: `${r.brand ?? ''}|${r.me ?? ''}` });
 });
 
 /* ---------- resident and parent portal ---------- */
@@ -405,8 +514,13 @@ api.get('/amenities/:id/slots', (req, res) => { if (!isClient(req.ctx)) need(req
 api.get('/guest-rooms/free', (req, res) => { if (!isClient(req.ctx)) need(req.ctx, 'guesthouse'); const from = isDate(String(req.query.from)); const to = isDate(String(req.query.to)); if (to <= from) throw bad('Departure must be after arrival'); const { rows } = engine.list(req.ctx, resources.guest_rooms, { f_status: 'active', size: 200 }); res.json(rows.map((r) => ({ ...r, free: guestRoomFree(r.id, from, to) }))); });
 
 /* ---------- platform owner ---------- */
-api.get('/platform/summary', (req, res) => { if (req.ctx.portal !== 'platform') throw forbidden(); res.json({ vendors: db.val("SELECT COUNT(*) FROM vendors WHERE status='active'"), facilities: db.val('SELECT COUNT(*) FROM facilities'), beds: db.val('SELECT COUNT(*) FROM beds'), residents: db.val("SELECT COUNT(*) FROM residents WHERE status IN ('active','notice')"), jobs: db.all('SELECT * FROM job_runs ORDER BY job') }); });
-api.post('/platform/support/:id', (req, res) => { if (req.ctx.portal !== 'platform') throw forbidden(); const v = db.get('SELECT id, name FROM vendors WHERE id=?', Number(req.params.id)); if (!v) throw notFound(); const reason = String(req.body.reason ?? '').trim(); if (reason.length < 5) throw fieldError('reason', 'Explain why access is needed'); tx(() => { db.run('UPDATE sessions SET vendor_override=? WHERE token=?', v.id, req.session.token); audit({ ...req.ctx, vendorId: v.id }, 'support access started', 'vendors', v.id, null, { reason }); }); res.json({ ok: true }); });
+api.get('/platform/summary', (req, res) => { needPlatform(req.ctx, 'customers'); res.json({ ...platformOverview(), jobs: platformCan(req.ctx, 'system') ? db.all('SELECT * FROM job_runs ORDER BY job') : null }); });
+api.get('/platform/roles', (req, res) => { if (req.ctx.portal !== 'platform') throw forbidden(); res.json(Object.entries(PLATFORM_ROLES).map(([value, r]) => ({ value, label: r.label, about: r.about, can: r.can }))); });
+api.get('/platform/team', (req, res) => { needPlatform(req.ctx, 'team'); res.json(teamList()); });
+api.post('/platform/team', (req, res) => { needPlatform(req.ctx, 'team'); res.status(201).json(tx(() => addTeamMember(req.ctx, req.body))); });
+api.patch('/platform/team/:id', (req, res) => { needPlatform(req.ctx, 'team'); res.json(tx(() => changeTeamMember(req.ctx, req.params.id, req.body ?? {}))); });
+api.get('/platform/activity', (req, res) => { needPlatform(req.ctx, 'activity'); res.json(platformActivity(req.query)); });
+api.post('/platform/support/:id', (req, res) => { needPlatform(req.ctx, 'support'); const v = db.get('SELECT id, name FROM vendors WHERE id=?', Number(req.params.id)); if (!v) throw notFound(); const reason = String(req.body.reason ?? '').trim(); if (reason.length < 5) throw fieldError('reason', 'Explain why access is needed'); tx(() => { db.run('UPDATE sessions SET vendor_override=? WHERE token=?', v.id, req.session.token); audit({ ...req.ctx, vendorId: v.id }, 'support access started', 'vendors', v.id, null, { reason }); }); res.json({ ok: true }); });
 api.delete('/platform/support', (req, res) => { if (!req.ctx.support) throw forbidden(); audit(req.ctx, 'support access ended', 'vendors', req.ctx.vendorId); db.run('UPDATE sessions SET vendor_override=NULL WHERE token=?', req.session.token); res.json({ ok: true }); });
 
 /* ---------- errors and static files ---------- */
@@ -417,6 +531,8 @@ if (fs.existsSync(dist)) { app.use(express.static(dist, { maxAge: '1h', setHeade
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
   if (err instanceof AppError) return res.status(err.status).json({ error: err.message, fields: err.fields });
+  // Database refusals that did not pass through the engine get the same answers as those that did.
+  if (['HM400', '23505', '23503'].includes(err.code)) { const e = engine.translate(err); return res.status(e.status).json({ error: e.message, fields: e.fields }); }
   if (err.type === 'entity.too.large') return res.status(413).json({ error: 'This file is too large (25 MB at most)' });
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'The request was not valid' });
   console.error(`${req.method} ${req.path}`, err);

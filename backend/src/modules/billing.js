@@ -281,7 +281,7 @@ resource('payments', {
   title: 'Payment', plural: 'Payments', module: 'billing', label: 't.number', search: ['resident_id', 'reference', 'customer_name'], dateField: 'date', no: ['edit', 'delete'], unique: ['facility_id, number'],
   portal: { resident: { view: true, hide: ['note'] }, parent: { view: true, hide: ['note'] } },
   fields: {
-    number: f.text('Receipt no.', { form: false, list: true }), resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true }), customer_name: f.text('Customer', { form: false }),
+    number: f.text('Receipt no.', { form: false, list: true }), resident_id: f.ref('Resident', 'residents', { required: true, serverOptional: true, list: true, filter: true }), customer_name: f.text('Customer', { form: false }),
     date: f.date('Payment date', { required: true, list: true }), amount: f.money('Amount', { required: true, min: 100, list: true }),
     mode: f.select('Mode', [...PAY_MODES, 'adjustment'], { required: true, list: true, filter: true }), reference: f.text('Reference / cheque no.', { list: true, help: 'Required for cheque and bank transfer' }), note: f.textarea('Note', { max: 500 }),
     status: f.select('Status', ['success', 'bounced'], { form: false, list: true, filter: true }), refunded: f.money('Refunded', { form: false }),
