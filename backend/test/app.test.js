@@ -213,7 +213,14 @@ test('visitors: pre-registration, walk-in approval, rules, blacklist, overstay a
   clock.set(at(today(), '10:00').toISOString()); const gate = await byOtp(DEMO.gate); const me = await byOtp(phoneOf(S.first[0])); const v = await me.post('/r/visitors', { name: 'Asha', phone: '9822222222', relation: 'Friend', gender: 'female', visit_date: today(), from_time: '10:00', to_time: '12:00' }); const { pass_code } = await me.get(`/r/visitors/${v.id}`); const s = await gate.post('/gate/scan', { code: pass_code }); await gate.post(`/r/visitors/${s.id}/check_in`); await me.fails('POST', '/r/visitors', 400, { name: 'Late', phone: '9822222223', relation: 'Friend', gender: 'male', visit_date: today(), from_time: '21:00', to_time: '23:00' });
   const walk = { resident_id: S.first[0], name: 'Walk In', phone: '9833333333', relation: 'Friend', gender: 'male' }; await gate.fails('POST', '/r/visitors', 400, walk); const photo = await upload(gate); const w = await gate.post('/r/visitors', { ...walk, photo, id_type: 'Aadhaar', id_number: '1234' }); assert.equal(w.status, 'waiting'); await gate.fails('POST', `/r/visitors/${w.id}/check_in`, 409); await me.post(`/r/visitors/${w.id}/allow`); await gate.post(`/r/visitors/${w.id}/check_in`); clock.set(at(today(), '14:00').toISOString()); await runJob('visitors'); assert.equal(db.val('SELECT overstay FROM visitors WHERE id=?', w.id), 1); await U.warden.post('/r/visitor_blacklist', { name: 'Bad', phone: '9844444440', reason: 'Trouble' }, { facility: S.boys }); await gate.fails('POST', '/r/visitors', 409, { ...walk, phone: '9844444440', photo, id_type: 'Aadhaar', id_number: '1' });
   const items = [{ id: 'a1', at: at(today(), '13:00').toISOString(), op: 'action', resource: 'visitors', record: v.id, action: 'check_out', data: {} }, { id: 'a2', at: at(today(), '13:05').toISOString(), op: 'create', resource: 'parcels', data: { resident_id: S.first[0], courier: 'Offline' } }, { id: 'a3', at: nowIso(), op: 'create', resource: 'users', data: {} }]; const r = await gate.post('/gate/sync', { items }); assert.deepEqual(r.results.map((x) => x.ok), [true, true, false]); assert.equal(db.val('SELECT out_at FROM visitors WHERE id=?', v.id).slice(0, 16), items[0].at.slice(0, 16)); await gate.post('/gate/sync', { items }); assert.equal(db.val("SELECT COUNT(*) FROM parcels WHERE courier='Offline'"), 1);
-  const svc = await gate.post('/r/visitors', { kind: 'service', name: 'Plumber', phone: '9855555555', purpose: 'Repair', host_id: db.val('SELECT id FROM users WHERE email=?', DEMO.warden) }); await gate.post(`/r/visitors/${svc.id}/check_in`); clock.set(null);
+  const svc = await gate.post('/r/visitors', { kind: 'service', name: 'Plumber', phone: '9855555555', purpose: 'Repair', host_id: db.val('SELECT id FROM users WHERE email=?', DEMO.warden) });
+  // Every visitor gets a pass: check-in returns it, it prints as a PDF, and scanning it at the gate leads to check-out.
+  assert.match((await gate.get(`/r/visitors/${svc.id}`)).pass_code, /^VS-[A-Z0-9]{10}$/); const ci = await gate.post(`/r/visitors/${svc.id}/check_in`); assert.match(ci.pass, /^VS-/);
+  const pdf = await gate.call('GET', `/visitors/${svc.id}/pass.pdf`); assert.equal(pdf.status, 200); assert.ok(pdf.type.includes('pdf')); assert.equal(pdf.data.subarray(0, 4).toString(), '%PDF');
+  const wpdf = await gate.call('GET', `/visitors/${w.id}/pass.pdf`); assert.equal(wpdf.status, 200); // with the visitor's photo
+  assert.equal((await gate.post('/gate/scan', { code: ci.pass })).id, svc.id); await gate.post(`/r/visitors/${svc.id}/check_out`);
+  assert.equal((await me.get(`/r/visitors/${w.id}`)).pass_code, undefined); // residents see codes only for visitors they invited
+  await U.other.fails('GET', `/visitors/${svc.id}/pass.pdf`, 404); clock.set(null);
 });
 
 test('guest house: booking, clash, bill to ledger, direct payment and late cancellation', async () => {
@@ -399,7 +406,9 @@ test('an ended subscription blocks staff changes but not residents, reading or e
 });
 
 test('one failing report schedule does not stop the others', async () => {
-  db.run('DELETE FROM report_schedules'); const a = await U.manager.post('/r/report_schedules', { report: 'occupancy', frequency: 'daily', format: 'csv', emails: ['a@example.test'], facility_id: S.boys }); const b = await U.warden.post('/r/report_schedules', { report: 'absentees', frequency: 'daily', format: 'csv', emails: ['b@example.test'], facility_id: S.boys }); db.run("UPDATE report_schedules SET report='gone' WHERE id=?", a.id); const error = await runJob('reports'); assert.match(error, new RegExp(`schedule ${a.id}`)); assert.equal(db.val('SELECT last_run FROM report_schedules WHERE id=?', b.id), today()); db.run('DELETE FROM report_schedules');
+  db.run('DELETE FROM report_schedules'); const a = await U.manager.post('/r/report_schedules', { report: 'occupancy', frequency: 'daily', format: 'csv', emails: ['a@example.test'], facility_id: S.boys }); const b = await U.warden.post('/r/report_schedules', { report: 'absentees', frequency: 'daily', format: 'csv', emails: ['b@example.test'], facility_id: S.boys }); assert.throws(() => db.run("UPDATE report_schedules SET report='gone' WHERE id=?", a.id), (e) => e.code === 'HM400' && e.column === 'report'); // the database refuses it
+  // A row saved by an older version can still name a report that no longer exists.
+  db.exec('ALTER TABLE report_schedules DISABLE TRIGGER hm_guard'); db.run("UPDATE report_schedules SET report='gone' WHERE id=?", a.id); db.exec('ALTER TABLE report_schedules ENABLE TRIGGER hm_guard'); const error = await runJob('reports'); assert.match(error, new RegExp(`schedule ${a.id}`)); assert.equal(db.val('SELECT last_run FROM report_schedules WHERE id=?', b.id), today()); db.run('DELETE FROM report_schedules');
 });
 
 test('the accounting export balances and includes deposits and refunds', async () => {
@@ -408,6 +417,164 @@ test('the accounting export balances and includes deposits and refunds', async (
 
 test('mobile boxes keep at most 10 digits and drop +91 or a leading 0', () => {
   for (const [typed, kept] of [['4569876875433223546', '4569876875'], ['+91 98765 43210', '9876543210'], ['919876543210', '9876543210'], ['09876543210', '9876543210'], ['98a7-65', '98765'], ['9198765432', '9198765432']]) assert.equal(phoneInput(typed), kept, typed);
+});
+
+test('breaks: a resident steps out with a printed pass and is back by scanning it or their ID', async () => {
+  const gate = await byOtp(DEMO.gate); const rid = S.first[2]; const f = { facility: S.boys };
+  const b = await gate.post('/r/breaks', { resident_id: rid, reason: 'Pharmacy', minutes: 20 }, f); assert.equal(b.status, 'out'); assert.match(b.pass_code, /^BR-[A-Z0-9]{10}$/);
+  assert.equal(db.val("SELECT direction FROM gate_logs WHERE resident_id=? ORDER BY id DESC LIMIT 1", rid), 'out');
+  await gate.fails('POST', '/r/breaks', 400, { resident_id: rid, reason: 'Again', minutes: 20 }, f); // already out
+  const slip = await gate.get(`/slips/breaks/${b.id}`); assert.equal(slip.code, b.pass_code); assert.equal(slip.label, 'BREAK PASS'); assert.ok(!JSON.stringify(slip).includes(db.val('SELECT phone FROM residents WHERE id=?', rid)));
+  const s = await gate.post('/gate/scan', { code: b.pass_code }); assert.deepEqual([s.kind, s.id], ['breaks', b.id]);
+  await gate.post(`/r/breaks/${b.id}/back`); assert.equal(db.val('SELECT status FROM breaks WHERE id=?', b.id), 'back');
+  await gate.fails('GET', `/slips/breaks/${b.id}`, 409); // a used pass does not print
+  // Scanning the resident's own ID on the way in also ends the break.
+  const b2 = await gate.post('/r/breaks', { resident_id: rid, reason: 'ATM', minutes: 15 }, f); const { qr } = await (await byOtp(phoneOf(rid))).get(`/my/home?resident_id=${rid}`);
+  const log = await gate.post('/gate/log', { resident_id: (await gate.post('/gate/scan', { code: qr })).id, direction: 'in' }); assert.match(log.message, /back from break/); assert.equal(db.val('SELECT status FROM breaks WHERE id=?', b2.id), 'back');
+  // Visitor and leave slips; residents and other organisations cannot print.
+  const v = db.get("SELECT id FROM visitors WHERE status IN ('approved','expected','waiting','inside') AND vendor_id=? LIMIT 1", S.vendor); if (v) assert.match((await gate.get(`/slips/visitors/${v.id}`)).code, /^VS-/);
+  const l = db.get("SELECT id FROM leaves WHERE status IN ('approved','out') AND vendor_id=? LIMIT 1", S.vendor); if (l) assert.match((await U.warden.get(`/slips/leaves/${l.id}`)).code, /^LV-/);
+  await (await byOtp(phoneOf(rid))).fails('GET', `/slips/breaks/${b2.id}`, 403); await U.other.fails('GET', `/slips/breaks/${b2.id}`, 404); await gate.fails('GET', `/slips/invoices/1`, 404);
+  assert.deepEqual(JSON.parse(db.val("SELECT permissions FROM roles WHERE vendor_id=? AND name='Security'", S.vendor)).breaks, ['view', 'create', 'edit', 'export']);
+});
+
+test('break rules: allowed hours, longest break, back-by time, daily limits, wait between breaks and late returns', async () => {
+  const was = nowIso(); const day = '2027-06-14'; const time = (hhmm) => clock.set(at(day, hhmm).toISOString());
+  const rid = db.val("SELECT id FROM residents WHERE facility_id=? AND status='active' AND id NOT IN (SELECT resident_id FROM leaves WHERE status IN ('out','approved')) AND id NOT IN (SELECT resident_id FROM breaks) ORDER BY id LIMIT 1", S.boys);
+  const f = { facility: S.boys }; const says = async (status, body, text) => { const e = await gate.fails('POST', '/r/breaks', status, { resident_id: rid, reason: 'Shop', ...body }, f); assert.match(JSON.stringify(e), text); };
+  time('05:30'); const gate = await byOtp(DEMO.gate); const owner = await byPassword(DEMO.admin);
+  await says(400, { minutes: 20 }, /allowed only from 06:00 to 22:00/);
+  time('21:30'); await says(400, { minutes: 45 }, /at most 30 minutes/); // must be back by 22:00
+  time('21:57'); await says(400, { minutes: 5 }, /no break can start now/);
+  time('10:00'); await says(400, { minutes: 90 }, /at most 60 minutes/); // longest break
+  const back = async (minutes, after) => { const b = await gate.post('/r/breaks', { resident_id: rid, reason: 'Shop', minutes }, f); clock.set(addMinutes(nowIso(), after)); await gate.post(`/r/breaks/${b.id}/back`); return b; };
+  await back(50, 50); await back(50, 50); // 100 of 120 minutes used today
+  await says(400, { minutes: 30 }, /20 minutes of breaks left today/);
+  await back(15, 15); await says(400, { minutes: 5 }, /used all 3 breaks for today/);
+  // The owner tightens the rules: a wait between breaks, a different grace and stopping breaks after late returns.
+  await owner.put(`/settings/breaks?scope=${S.boys}`, { max_per_day: 0, max_minutes_day: 0, gap_minutes: 30, grace_minutes: 10, block_after_late: 1 });
+  await says(400, { minutes: 10 }, /next break from \d\d:\d\d/);
+  clock.set(addMinutes(nowIso(), 30)); const ontime = await back(10, 18); assert.equal(Boolean(db.val('SELECT late FROM breaks WHERE id=?', ontime.id)), false); // 8 minutes over, inside the 10-minute grace
+  clock.set(addMinutes(nowIso(), 30)); const lateOne = await back(10, 25); assert.equal(Boolean(db.val('SELECT late FROM breaks WHERE id=?', lateOne.id)), true);
+  clock.set(addMinutes(nowIso(), 30)); await says(400, { minutes: 10 }, /back late 1 times in 30 days, breaks stopped/);
+  await owner.del(`/settings/breaks?scope=${S.boys}`); clock.set(was);
+});
+
+test('after gate closing the app is told what is closed, so it hides those steps, and the server refuses them too', async () => {
+  const was = nowIso(); const day = '2027-07-05'; const time = (hhmm) => clock.set(at(day, hhmm).toISOString()); const f = { facility: S.boys };
+  time('10:00'); const gate = await byOtp(DEMO.gate);
+  const rid = db.val("SELECT id FROM residents WHERE facility_id=? AND status='active' AND id NOT IN (SELECT resident_id FROM leaves WHERE status IN ('out','approved')) AND id NOT IN (SELECT resident_id FROM breaks WHERE status='out') ORDER BY id DESC LIMIT 1", S.boys);
+  const svc = await gate.post('/r/visitors', { kind: 'service', name: 'Electrician', phone: '9855512399', purpose: 'Wiring', host_id: db.val('SELECT id FROM users WHERE email=?', DEMO.warden) }, f);
+  // Daytime: everything is open; the break list gives each resident the longest break they can take now.
+  let now = (await gate.get('/gate/now', undefined, f))[S.boys]; assert.deepEqual([now.gate.shut, now.visiting.open, now.breaks.ok], [false, true, true]);
+  let row = await gate.get(`/r/visitors/${svc.id}`, undefined, f); assert.ok(row._actions.includes('check_in')); assert.equal(row._blocked, undefined);
+  let opts = await gate.get('/options/residents?for=break&all=1', undefined, f); assert.ok(opts.find((o) => o.value === rid).max >= 5);
+  // 23:00, after the 22:00 closing: no going out, no new visitors or check-ins, no breaks. Each comes with the reason instead of a button.
+  time('23:00'); now = (await gate.get('/gate/now', undefined, f))[S.boys];
+  assert.deepEqual([now.gate.shut, now.visiting.open, now.breaks.ok], [true, false, false]); assert.match(now.breaks.why, /only from 06:00 to 22:00/);
+  row = await gate.get(`/r/visitors/${svc.id}`, undefined, f); assert.ok(!row._actions.includes('check_in')); assert.match(row._blocked.check_in, /Visit is for|Gate closed until 06:00/);
+  await gate.fails('POST', `/r/visitors/${svc.id}/check_in`, 409);
+  await gate.fails('POST', '/r/visitors', 409, { kind: 'service', name: 'Late Courier', phone: '9855512398', purpose: 'Delivery', host_id: db.val('SELECT id FROM users WHERE email=?', DEMO.warden) }, f);
+  opts = await gate.get('/options/residents?for=break&all=1', undefined, f); assert.ok(opts.length && opts.every((o) => o.why && o.max === undefined));
+  await gate.fails('POST', '/r/breaks', 400, { resident_id: rid, reason: 'Shop', minutes: 10 }, f);
+  const { qr } = await (await byOtp(phoneOf(rid))).get(`/my/home?resident_id=${rid}`); const scanned = await gate.post('/gate/scan', { code: qr }, f);
+  assert.equal(scanned.gate.shut, true); assert.equal(scanned.next, 'in'); // only "Coming in" is offered
+  await gate.fails('POST', '/gate/log', 409, { resident_id: rid, direction: 'out' }, f);
+  // Next morning a resident already on a break shows the reason in the break list.
+  time('10:00'); const b = await gate.post('/r/breaks', { resident_id: rid, reason: 'Shop', minutes: 10 }, f);
+  opts = await gate.get('/options/residents?for=break&all=1', undefined, f); assert.equal(opts.find((o) => o.value === rid).why, 'Already out on a break');
+  await gate.post(`/r/breaks/${b.id}/back`, undefined, f); db.run("UPDATE visitors SET status='cancelled' WHERE id=?", svc.id); clock.set(was);
+});
+
+test('after a new facility: blocks, floors and rooms with beds are set up in one step, all or nothing', async () => {
+  const fac = S.girls; const count = (t) => db.val(`SELECT COUNT(*) FROM ${t} WHERE facility_id=?`, fac);
+  const before = { blocks: count('blocks'), floors: count('floors'), rooms: count('rooms'), beds: count('beds') };
+  const plan = { blocks: [
+    { name: 'Tower X', prefix: 'X', floors: [{ name: 'Ground floor', level: 0, rooms: 3, type: 'double', bath: 'attached' }, { name: 'Floor 1', level: 1, rooms: 2, type: 'triple', ac: true }] },
+    { name: 'Tower Y', prefix: 'Y', floors: [{ name: 'Ground floor', level: 0, rooms: 1, type: 'dormitory', beds: 8 }, { name: 'Floor 1', level: 1, rooms: 0 }] },
+  ] };
+  const r = await U.admin.post(`/facilities/${fac}/layout`, plan);
+  assert.deepEqual([r.blocks, r.floors, r.rooms, r.beds], [2, 4, 6, 3 * 2 + 2 * 3 + 8]);
+  assert.deepEqual(db.all("SELECT number FROM rooms WHERE facility_id=? AND number LIKE 'X%' ORDER BY number", fac).map((x) => x.number), ['X101', 'X102', 'X103', 'X201', 'X202']);
+  assert.equal(db.val("SELECT COUNT(*) FROM beds WHERE room_id=(SELECT id FROM rooms WHERE facility_id=? AND number='Y101')", fac), 8);
+  assert.equal(Boolean(db.val("SELECT ac FROM rooms WHERE facility_id=? AND number='X201'", fac)), true);
+  // The same plan again: the room numbers are taken, so nothing at all is created.
+  const after = { blocks: count('blocks'), floors: count('floors'), rooms: count('rooms'), beds: count('beds') };
+  const e = await U.admin.fails('POST', `/facilities/${fac}/layout`, 409, plan); assert.match(e.error, /already used: X101/);
+  assert.deepEqual({ blocks: count('blocks'), floors: count('floors'), rooms: count('rooms'), beds: count('beds') }, after);
+  assert.deepEqual([after.blocks - before.blocks, after.rooms - before.rooms], [2, 6]);
+  await U.admin.fails('POST', `/facilities/${fac}/layout`, 400, { blocks: [] });
+  await U.admin.fails('POST', `/facilities/${fac}/layout`, 400, { blocks: [{ name: 'Z', floors: [{ name: 'G', level: 0, rooms: 2 }] }] }); // no room type
+  await (await byOtp(DEMO.gate)).fails('POST', `/facilities/${fac}/layout`, 403, plan);
+  await U.other.fails('POST', `/facilities/${fac}/layout`, 404, plan);
+});
+
+test('a facility with only its setup can be deleted; one with history says what it still has', async () => {
+  const f = await U.admin.post('/r/facilities', { name: 'Spare House', code: 'SPH', type: 'boys', address: 'FC Road', city: 'Pune', state: 'MH', pincode: '411004', contact_phone: '9000022222', legal_entity: 'Demo', invoice_prefix: 'SPH' });
+  await U.admin.post(`/facilities/${f.id}/layout`, { blocks: [{ name: 'A Block', prefix: 'A', floors: [{ name: 'Ground floor', level: 0, rooms: 2, type: 'double' }] }] });
+  await U.admin.post(`/r/facilities/${f.id}/copy_settings`, { from: S.boys, lists: ['fee_plans', 'menus', 'sla_rules'] });
+  await U.admin.put(`/settings/billing?scope=${f.id}`, { due_days: 4 });
+  const mgr = db.get("SELECT id, facility_ids FROM users WHERE email=?", DEMO.manager); db.run('UPDATE users SET facility_ids=? WHERE id=?', JSON.stringify([...JSON.parse(mgr.facility_ids || '[]'), f.id]), mgr.id);
+  for (const t of ['beds', 'fine_types', 'fee_plans', 'menus']) assert.ok(db.val(`SELECT COUNT(*) FROM ${t} WHERE facility_id=?`, f.id) > 0, t);
+  const meta = await U.admin.get('/meta'); assert.match(meta.resources.facilities.deleteNote, /rooms, beds and settings/);
+  await U.admin.del(`/r/facilities/${f.id}`);
+  assert.equal(db.val('SELECT COUNT(*) FROM facilities WHERE id=?', f.id), 0);
+  for (const t of ['blocks', 'floors', 'rooms', 'beds', 'fine_types', 'fee_plans', 'menus', 'sla_rules', 'settings']) assert.equal(db.val(`SELECT COUNT(*) FROM ${t} WHERE facility_id=?`, f.id), 0, t);
+  assert.equal(JSON.parse(db.val('SELECT facility_ids FROM users WHERE id=?', mgr.id)).includes(f.id), false);
+  assert.ok(db.val("SELECT COUNT(*) FROM audit_log WHERE action='delete' AND entity='facilities' AND entity_id=?", f.id));
+  // A lived-in facility stays, and the message names what it still has.
+  const e = await U.admin.fails('DELETE', `/r/facilities/${S.girls}`, 409); assert.match(e.error, /still has \d+ resident.*Deactivate it instead/);
+  assert.equal(db.val('SELECT COUNT(*) FROM facilities WHERE id=?', S.girls), 1);
+});
+
+test('the last step after a new facility: choose which staff work there', async () => {
+  const f = await U.admin.post('/r/facilities', { name: 'Staff House', code: 'STH', type: 'girls', address: 'JM Road', city: 'Pune', state: 'MH', pincode: '411005', contact_phone: '9000044444', legal_entity: 'Demo', invoice_prefix: 'STH' });
+  const list = await U.admin.get(`/facilities/${f.id}/staff`); const warden = db.val('SELECT id FROM users WHERE email=?', DEMO.warden);
+  assert.ok(list.length > 0 && list.every((u) => !u.here) && !list.some((u) => u.role === 'Owner'), JSON.stringify(list));
+  assert.ok(list.find((u) => u.id === warden).elsewhere.length > 0);
+  await U.warden.fails('GET', '/r/rooms', 403, undefined, { facility: f.id });
+  const r = await U.admin.put(`/facilities/${f.id}/staff`, { user_ids: [warden] }); assert.deepEqual([r.added, r.removed, r.staff], [1, 0, 1]);
+  assert.ok(JSON.parse(db.val('SELECT facility_ids FROM users WHERE id=?', warden)).includes(f.id));
+  await U.warden.get('/r/rooms', undefined, { facility: f.id });
+  assert.ok(db.val("SELECT COUNT(*) FROM audit_log WHERE action='added to facility' AND entity='users' AND entity_id=?", warden));
+  // Someone who works only here stays: staff need at least one facility.
+  const only = list.find((u) => u.id !== warden); const kept = db.val('SELECT facility_ids FROM users WHERE id=?', only.id); db.run('UPDATE users SET facility_ids=? WHERE id=?', JSON.stringify([f.id]), only.id);
+  assert.equal((await U.admin.get(`/facilities/${f.id}/staff`)).find((u) => u.id === only.id).fixed, 'Works only here');
+  const off = await U.admin.put(`/facilities/${f.id}/staff`, { user_ids: [] }); assert.deepEqual([off.removed, off.staff], [1, 1]);
+  assert.equal(JSON.parse(db.val('SELECT facility_ids FROM users WHERE id=?', warden)).includes(f.id), false);
+  db.run('UPDATE users SET facility_ids=? WHERE id=?', kept, only.id);
+  await U.admin.fails('PUT', `/facilities/${f.id}/staff`, 400, { user_ids: [999999] });
+  await (await byOtp(DEMO.gate)).fails('PUT', `/facilities/${f.id}/staff`, 403, { user_ids: [] });
+  await U.other.fails('GET', `/facilities/${f.id}/staff`, 404);
+  await U.admin.del(`/r/facilities/${f.id}`);
+});
+
+test('cameras: managers add them, gate staff and wardens watch them, residents cannot', async () => {
+  const cam = await U.admin.post('/r/cameras', { name: 'Main gate', area: 'main gate', kind: 'hls', url: 'https://cam.example.test/gate/index.m3u8' }, { facility: S.boys });
+  await U.admin.post('/r/cameras', { name: 'Mess hall', area: 'mess', kind: 'snapshot', url: 'https://cam.example.test/mess.jpg', position: 2 }, { facility: S.boys });
+  await U.admin.fails('POST', '/r/cameras', 409, { name: 'Main gate', area: 'main gate', kind: 'hls', url: 'https://cam.example.test/2.m3u8' }, { facility: S.boys });
+  const e = await U.admin.fails('POST', '/r/cameras', 400, { name: 'Bad', area: 'other', kind: 'mjpeg', url: 'rtsp://10.0.0.5/stream' }, { facility: S.boys }); assert.ok(e.fields?.url);
+  const gate = await byOtp(DEMO.gate); const seen = await gate.get('/r/cameras?f_status=active', undefined, { facility: S.boys });
+  assert.deepEqual(seen.rows.map((c) => c.name), ['Main gate', 'Mess hall']); assert.equal(seen.rows[1].refresh, 2);
+  await gate.fails('POST', '/r/cameras', 403, { name: 'X', area: 'other', kind: 'hls', url: 'https://x.test/a.m3u8' }, { facility: S.boys });
+  await U.warden.get('/r/cameras', undefined, { facility: S.boys }); await U.accounts.fails('GET', '/r/cameras', 403);
+  await U.resident.fails('GET', '/r/cameras', 403);
+  assert.ok((await U.admin.get('/meta')).modules.cameras);
+  // An owner role saved before cameras existed still has every right.
+  const ownerRole = db.get('SELECT id, permissions FROM roles WHERE vendor_id=? AND system=1', S.vendor); const saved = typeof ownerRole.permissions === 'string' ? JSON.parse(ownerRole.permissions) : ownerRole.permissions;
+  db.run('UPDATE roles SET permissions=? WHERE id=?', JSON.stringify({ ...saved, cameras: undefined }), ownerRole.id);
+  assert.equal((await U.admin.get('/r/cameras', undefined, { facility: S.boys })).total, 2);
+  db.run('UPDATE roles SET permissions=? WHERE id=?', JSON.stringify(saved), ownerRole.id);
+  await U.admin.del(`/r/cameras/${cam.id}`);
+});
+
+test('the owner name and the organisation contact person stay the same', async () => {
+  const name = (await U.admin.get('/me')).user.name; const contact = db.val('SELECT contact_name FROM vendors WHERE id=?', S.vendor);
+  db.run('UPDATE vendors SET contact_name=? WHERE id=?', 'Someone Else', S.vendor); // names that already differ
+  await U.admin.patch(`/r/vendors/${S.vendor}`, { contact_name: 'Raj Mali' }); assert.equal((await U.admin.get('/me')).user.name, 'Raj Mali');
+  await U.admin.put('/me/name', { name: 'Meenal Rao' }); assert.equal(db.val('SELECT contact_name FROM vendors WHERE id=?', S.vendor), 'Meenal Rao');
+  assert.equal((await U.manager.get('/me')).user.name === 'Meenal Rao', false); // only the owner's login follows
+  await U.admin.put('/me/name', { name }); db.run('UPDATE vendors SET contact_name=? WHERE id=?', contact, S.vendor);
 });
 
 test('residents can be found by their room and bed', async () => {
@@ -432,4 +599,159 @@ test('searches, list filters and every report with every option run on Postgres'
   await U.manager.get('/r/residents?q=5', undefined, f);
   assert.ok((await U.admin.get(`/r/users?f_facility_ids=${S.boys}`)).total > 0, 'filter on a list of ids');
   await U.admin.get('/r/report_schedules?f_emails=a@example.test');
+});
+
+test('subscription plans: the platform manages them and they limit what a customer can use', async () => {
+  const p = U.platform; const blue = db.val("SELECT id FROM vendors WHERE name LIKE 'Blue Gate%'"); const was = db.val('SELECT plan_id FROM vendors WHERE id=?', blue);
+  const plans = await p.get('/r/plans?size=50'); assert.deepEqual(plans.rows.map((x) => x.code).sort(), ['premium', 'standard', 'trial']);
+  await U.admin.fails('GET', '/r/plans', 403); await U.admin.fails('POST', '/r/plans', 403, { name: 'Free for all', code: 'free', price_monthly: 0 });
+  const basic = await p.post('/r/plans', { name: 'Basic test', code: 'basic_test', price_monthly: 99900, max_facilities: 1, modules: ['complaints'] });
+  await p.fails('POST', '/r/plans', 409, { name: 'Again', code: 'basic_test', price_monthly: 1 });
+  await p.patch(`/r/plans/${basic.id}`, { description: 'Only complaints' });
+  // An owner cannot move their own company to another plan.
+  await U.other.patch(`/r/vendors/${blue}`, { plan_id: basic.id }); assert.equal(db.val('SELECT plan_id FROM vendors WHERE id=?', blue), was);
+  assert.ok((await U.other.get('/r/cameras')).rows, 'the trial plan has every feature');
+  await p.patch(`/r/vendors/${blue}`, { plan_id: basic.id }); assert.equal(db.val('SELECT plan FROM vendors WHERE id=?', blue), 'basic_test');
+  const me = await U.other.get('/me'); assert.ok(!me.plan_modules.includes('cameras') && me.plan_modules.includes('complaints') && me.plan_modules.includes('residents'));
+  assert.equal(me.permissions.cameras, undefined); await U.other.fails('GET', '/r/cameras', 403); await U.other.get('/r/residents?size=1');
+  await p.fails('DELETE', `/r/plans/${basic.id}`, 409);
+  await p.patch(`/r/vendors/${blue}`, { plan_id: was }); await U.other.get('/r/cameras'); await p.del(`/r/plans/${basic.id}`);
+  const s = await p.get('/platform/summary'); assert.ok(s.mrr > 0 && s.plans.length === 3 && Array.isArray(s.jobs));
+});
+
+test('platform team: sub-admins only get what their role allows', async () => {
+  const p = U.platform; const email = 'helper@platform.test'; const password = 'Helper#2026pass';
+  await U.admin.fails('GET', '/platform/team', 403);
+  await p.fails('POST', '/platform/team', 400, { name: 'H', email: 'bad', role: 'nobody', password });
+  const h = await p.post('/platform/team', { name: 'Help Desk', email, role: 'support', password }); assert.equal(h.role, 'support');
+  await p.fails('POST', '/platform/team', 400, { name: 'Help Desk', email, role: 'support', password });
+  const helper = await byPassword(email, password); const me = await helper.get('/me'); assert.equal(me.platform.role, 'support'); assert.ok(me.platform.can.includes('support') && !me.platform.can.includes('team'));
+  await helper.get('/platform/summary'); assert.equal((await helper.get('/platform/summary')).jobs, null);
+  await helper.get('/r/vendors?size=5'); await helper.fails('PATCH', `/r/vendors/${S.vendor}`, 403, { name: 'Renamed' }); await helper.fails('POST', '/r/plans', 403, { name: 'X', code: 'x', price_monthly: 1 });
+  await helper.fails('GET', '/platform/team', 403); await helper.fails('GET', '/platform/activity', 403);
+  helper.signIn = null; await p.patch(`/platform/team/${h.id}`, { role: 'billing' }); await helper.fails('GET', '/me', 401); // a new role signs them out
+  const again = await byPassword(email, password); await again.patch(`/r/vendors/${S.vendor}`, { legal_name: 'Nestway Living Pvt Ltd' }); await again.get('/platform/activity');
+  await again.fails('POST', `/platform/support/${S.vendor}`, 403, { reason: 'Ticket 7' });
+  const self = (await p.get('/me')).user.id; await p.fails('PATCH', `/platform/team/${self}`, 409, { status: 'inactive' }); await p.fails('PATCH', `/platform/team/${self}`, 409, { role: 'viewer' });
+  again.signIn = null; await p.patch(`/platform/team/${h.id}`, { status: 'inactive' }); await again.fails('GET', '/me', 401);
+  assert.ok((await p.get('/platform/activity')).rows.some((a) => a.action === 'team member added'));
+});
+
+/* ---------- database guards (src/core/guards.js) ---------- */
+const { translate } = await import('../src/core/engine.js');
+const { withErasure } = await import('../src/core/guards.js');
+const { savepoint } = await import('../src/core/db.js');
+/** Runs raw SQL that the database must refuse with the API's own message for that column. */
+const refused = (column, message, sql, ...params) => assert.throws(() => db.run(sql, ...params), (e) => {
+  assert.equal(e.code, 'HM400', `${sql} → ${e.code} ${e.message}`); assert.equal(e.column, column); if (message) assert.equal(e.message, message); return true;
+});
+const camera = (extra = {}) => ({ vendor_id: S.vendor, facility_id: S.boys, name: `Guard test ${++serial}`, area: 'outside', kind: 'mjpeg', url: 'https://cam.example.test/live', refresh: 2, position: 0, status: 'active', created_at: nowIso(), updated_at: nowIso(), ...extra });
+const cameras = () => db.val('SELECT COUNT(*) FROM cameras');
+
+test('database guards: every table gets one, valid rows pass and invalid ones are refused with the API message', async () => {
+  const tables = db.all("SELECT event_object_table t FROM information_schema.triggers WHERE trigger_name='hm_guard' GROUP BY 1").map((r) => r.t);
+  for (const t of ['cameras', 'residents', 'users', 'payments', 'invoices', 'plans', 'vendors', 'facilities']) assert.ok(tables.includes(t), `no guard on ${t}`);
+  const id = db.insert('cameras', camera()); assert.ok(id > 0);
+  const ins = (x) => [`INSERT INTO cameras (${Object.keys(x).join(',')}) VALUES (${Object.keys(x).map(() => '?').join(',')})`, ...Object.values(x)];
+  refused('name', 'Camera name is required', ...ins(camera({ name: null })));
+  refused('name', 'Camera name is required', ...ins(camera({ name: '   ' }))); // empty after trimming
+  refused('name', 'Camera name must be at most 60 characters', ...ins(camera({ name: 'x'.repeat(61) })));
+  refused('area', 'Area is not a valid choice', ...ins(camera({ area: 'roof; DROP TABLE cameras' })));
+  refused('url', 'Stream address must be a web address starting with https:// (or http://)', ...ins(camera({ url: 'javascript:alert(1)' })));
+  refused('refresh', 'Refresh every (seconds) must be at least 1', ...ins(camera({ refresh: 0 })));
+  refused('refresh', 'Refresh every (seconds) must be a whole number', ...ins(camera({ refresh: 1.5 })));
+  refused('refresh', 'Refresh every (seconds) must be at most 60', ...ins(camera({ refresh: 61 })));
+  const r = (await newResident()).id;
+  refused('phone', 'Mobile must be a 10-digit Indian mobile number', 'UPDATE residents SET phone=? WHERE id=?', '12345', r);
+  refused('email', 'Email must be a valid email address', 'UPDATE residents SET email=? WHERE id=?', 'not-an-email', r);
+  refused('dob', null, 'UPDATE residents SET dob=? WHERE id=?', '2024-02-30', r);
+  refused('name', 'Full name must be at least 2 characters', 'UPDATE residents SET name=? WHERE id=?', 'A', r);
+  // The API answers with exactly the same words.
+  const api = await U.manager.fails('POST', '/r/cameras', 400, { name: 'Bad address', kind: 'mjpeg', url: 'javascript:alert(1)' }, { facility: S.boys });
+  assert.equal(api.fields.url, 'Stream address must be a web address starting with https:// (or http://)');
+  // A guard error that reaches the API answers like the API's own validation.
+  const t = translate(Object.assign(new Error('Camera name is required'), { code: 'HM400', column: 'name' }));
+  assert.deepEqual([t.status, t.message, t.fields], [400, 'Please check the highlighted fields', { name: 'Camera name is required' }]);
+  db.run('DELETE FROM cameras WHERE id=?', id);
+});
+
+test('database guards: references and facilities must belong to the same customer', async () => {
+  const otherFacility = db.val('SELECT id FROM facilities WHERE vendor_id=? ORDER BY id LIMIT 1', S.other); const otherRole = db.val('SELECT id FROM roles WHERE vendor_id=? ORDER BY id LIMIT 1', S.other);
+  const manager = db.val('SELECT id FROM users WHERE email=?', DEMO.manager);
+  refused('facility_id', 'Select a facility you can access', 'INSERT INTO cameras (vendor_id, facility_id, name, area, kind, url, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)', S.vendor, otherFacility, 'Not mine', 'outside', 'hls', 'https://x.test/a', nowIso(), nowIso());
+  refused('role_id', 'Role is not a valid choice', 'UPDATE users SET role_id=? WHERE id=?', otherRole, manager);
+  refused('facility_ids', 'Facilities has an invalid choice', 'UPDATE users SET facility_ids=? WHERE id=?', JSON.stringify([S.boys, otherFacility]), manager);
+  refused('facility_ids', 'Facilities has an invalid choice', 'UPDATE users SET facility_ids=? WHERE id=?', '[1, "1 OR 1=1"]', manager);
+  // A record id that does not exist at all is still caught by its foreign key.
+  assert.throws(() => db.run('UPDATE users SET role_id=? WHERE id=?', 99999999, manager), (e) => ['HM400', '23503'].includes(e.code));
+});
+
+test('database guards: an update checks only what changed, and older rows keep working', async () => {
+  const id = db.insert('cameras', camera());
+  db.exec('ALTER TABLE cameras DISABLE TRIGGER hm_guard'); db.run("UPDATE cameras SET url='rtsp://old-style' WHERE id=?", id); db.exec('ALTER TABLE cameras ENABLE TRIGGER hm_guard');
+  db.run('UPDATE cameras SET position=5 WHERE id=?', id); assert.equal(db.val('SELECT position FROM cameras WHERE id=?', id), 5);
+  refused('url', null, 'UPDATE cameras SET url=? WHERE id=?', 'rtsp://still-bad', id);
+  db.run('DELETE FROM cameras WHERE id=?', id);
+});
+
+test('database guards: a failed step rolls back the whole transaction', async () => {
+  const before = cameras();
+  assert.throws(() => tx(() => { db.insert('cameras', camera()); db.insert('cameras', camera({ kind: 'telnet' })); }), (e) => e.code === 'HM400' && e.column === 'kind');
+  assert.equal(cameras(), before, 'the first, valid camera was rolled back too');
+  // Through the API: the facility layout is all or nothing, and a duplicate camera name is a conflict.
+  const first = await U.manager.post('/r/cameras', { name: 'Duplicate check', kind: 'mjpeg', url: 'https://cam.test/1' }, { facility: S.boys });
+  const dup = await U.manager.fails('POST', '/r/cameras', 409, { name: 'Duplicate check', kind: 'mjpeg', url: 'https://cam.test/2' }, { facility: S.boys }); assert.ok(dup.error);
+  assert.throws(() => db.insert('cameras', camera({ name: 'Duplicate check' })), (e) => e.code === '23505');
+  await U.manager.del(`/r/cameras/${first.id}`);
+});
+
+test('database guards: the privacy clean-up may blank personal fields, and nothing else can', async () => {
+  const r = (await newResident()).id;
+  refused('phone', 'Mobile is required', 'UPDATE residents SET phone=NULL WHERE id=?', r);
+  tx(() => withErasure(db, () => { db.run('UPDATE residents SET phone=NULL, guardian_phone=NULL WHERE id=?', r); assert.throws(() => savepoint(() => db.run("UPDATE residents SET phone='123' WHERE id=?", r)), (e) => e.code === 'HM400'); }));
+  assert.equal(db.val('SELECT phone FROM residents WHERE id=?', r), null);
+  assert.equal(db.val('SELECT hm_erasing()'), false, 'the permission ends with the clean-up');
+  refused('name', 'Full name is required', "UPDATE residents SET name='' WHERE id=?", r);
+});
+
+test('SQL injection attempts are treated as plain text everywhere', async () => {
+  const f = { facility: S.boys }; const evil = ["' OR '1'='1", "1; DROP TABLE cameras; --", "x') UNION SELECT password_hash, email FROM users --", '%_\\', "1 OR 1=1"];
+  const cam = await U.manager.post('/r/cameras', { name: "Robert'); DROP TABLE cameras;--", kind: 'mjpeg', url: "https://cam.test/a'--" }, f);
+  assert.equal((await U.manager.get(`/r/cameras/${cam.id}`, undefined, f)).name, "Robert'); DROP TABLE cameras;--");
+  for (const x of evil) {
+    const q = encodeURIComponent(x);
+    for (const path of [`/r/cameras?q=${q}`, `/r/cameras?sort=${q}`, `/r/cameras?f_name=${q}`, `/r/cameras?f_id=${q}`, `/r/residents?q=${q}`, `/r/residents?f_status=${q}`, `/options/residents?q=${q}`, `/audit?q=${q}`]) {
+      const res = await U.manager.call('GET', path, undefined, f); assert.ok(res.status < 500, `${path} → ${res.status}`);
+      if (res.status === 200 && res.data.rows) assert.ok(res.data.rows.every((row) => !('password_hash' in row) && (row.vendor_id === undefined || row.vendor_id === S.vendor)), path);
+    }
+    assert.equal((await U.manager.call('GET', `/r/${encodeURIComponent(`cameras${x}`)}`, undefined, f)).status, 404);
+    assert.ok((await U.manager.call('POST', '/auth/login', { email: x, password: x })).status < 500);
+  }
+  assert.equal((await U.manager.get(`/r/cameras?q=${encodeURIComponent("' OR '1'='1")}`, undefined, f)).total, 0, 'a quote is searched for, not run');
+  assert.ok(db.val('SELECT COUNT(*) FROM cameras') >= 1 && db.val('SELECT COUNT(*) FROM users') > 1, 'tables are intact');
+  assert.equal((await U.other.get('/r/cameras')).rows.some((c) => c.id === cam.id), false, 'another customer still cannot see it');
+  await U.manager.del(`/r/cameras/${cam.id}`, undefined, f);
+});
+
+test('live updates: the account version moves only for account changes, and platform team work does not reload customers', async () => {
+  const v = async (c) => c.get('/changes');
+  const before = await v(U.resident); assert.ok('me' in before);
+  await U.manager.post('/r/notices', { title: 'Water off at 3', body: 'Maintenance on the tank', audience: { type: 'facility', ids: [] } }, { facility: S.boys });
+  const after = await v(U.resident); assert.notEqual(after.v, before.v, 'screens reload'); assert.equal(after.me, before.me, 'but the account does not');
+  await new Promise((r) => setTimeout(r, 5)); await U.manager.patch(`/r/residents/${S.first[0]}`, { institute: 'City College' }, { facility: S.boys });
+  assert.notEqual((await v(U.resident)).me, after.me, 'a change to the resident moves the account version');
+  // The platform team: team changes reload no customer; a plan change reloads every customer.
+  const quiet = await v(U.admin);
+  await U.platform.post('/platform/team', { name: 'Live Check', email: 'live@platform.test', role: 'viewer', password: 'Live#2026pass' });
+  assert.equal((await v(U.admin)).v.split('|')[3], quiet.v.split('|')[3], 'team work does not move the customer counter');
+  const plan = (await U.platform.get('/r/plans?size=50')).rows.find((p) => p.code === 'premium');
+  await U.platform.patch(`/r/plans/${plan.id}`, { description: 'Every feature, for groups of hostels.' });
+  assert.notEqual((await v(U.admin)).v.split('|')[3], quiet.v.split('|')[3], 'a plan change does');
+});
+
+test('sign-in: a wrong password and an unknown email get the same answer', async () => {
+  const a = await client().fails('POST', '/auth/login', 401, { email: DEMO.manager, password: 'Wrong#2026pass' });
+  const b = await client().fails('POST', '/auth/login', 401, { email: 'nobody-here@demo.test', password: 'Wrong#2026pass' });
+  assert.equal(a.error, b.error);
+  await client().post('/auth/login', { email: DEMO.manager, password: DEMO.password });
 });

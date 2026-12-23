@@ -1,5 +1,6 @@
 // Generic, scoped CRUD + workflow engine for every registered resource.
 import { validate, optionLabel, optionValue, humanize } from '../../../shared/fields.js';
+import { GUARD_ERROR } from './guards.js';
 import { resources, hydrate } from './registry.js';
 import { db, tx } from './db.js';
 import { IN, IN_TEXT, activity, audit, can, isClient, need } from './context.js';
@@ -47,8 +48,16 @@ export function scopeWhere(d, ctx, { active = false } = {}) {
 export function access(d, ctx, action = 'view') {
   if (ctx.system) return true;
   if (isClient(ctx)) return Boolean(d.portal[ctx.portal]?.[action]);
-  if (ctx.portal === 'platform') return d.scope === 'platform' && action !== 'delete';
-  if (d.scope === 'platform') return ctx.owner && ['view', 'edit'].includes(action);
+  // Platform logins: each platform resource names the capability it needs (`platform: 'customers'` needs customers,
+  // and customers.edit to change anything). Customers are never deleted from here.
+  if (ctx.portal === 'platform') {
+    if (d.scope !== 'platform') return false;
+    const cap = d.platform ?? 'customers';
+    if (action === 'view' || action === 'export') return Boolean(ctx.platformCan?.has(cap));
+    if (action === 'delete' && !d.platformDelete) return false;
+    return Boolean(ctx.platformCan?.has(`${cap}.edit`));
+  }
+  if (d.scope === 'platform') return !d.platformOnly && ctx.owner && ['view', 'edit'].includes(action);
   if ((d.no ?? []).includes(action)) return false;
   return can(ctx, d.module, action);
 }
@@ -64,7 +73,7 @@ function selectSql(d) {
 function actionAllowed(d, ctx, a) {
   if (ctx.system) return true;
   if (isClient(ctx)) return Boolean(a.portals?.includes(ctx.portal));
-  if (ctx.portal === 'platform') return d.scope === 'platform';
+  if (ctx.portal === 'platform') return d.scope === 'platform' && Boolean(ctx.platformCan?.has(`${d.platform ?? 'customers'}.edit`));
   return a.staff !== false && d.scope !== 'platform' && can(ctx, a.module ?? d.module, a.perm ?? 'edit');
 }
 function present(d, ctx, row) {
@@ -72,7 +81,14 @@ function present(d, ctx, row) {
   for (const [c, x] of d.columns) {
     if (x.type === 'refs' && row[c]?.length) row[`${c}__label`] = db.all(`SELECT ${labelSql(x.ref, 'r')} l FROM ${resources[x.ref].table} r WHERE r.id ${IN}`, j(row[c])).map((r) => r.l).join(', ');
   }
-  row._actions = Object.entries(d.actions).filter(([, a]) => actionAllowed(d, ctx, a) && (!a.when || a.when(row, ctx))).map(([k]) => k);
+  // An action can be right for the status but not for now (gate hours, a pass's time window). `blocked` names the reason:
+  // the action is then left out of the buttons and the reason is shown instead, so nobody presses it and gets an error.
+  const blocked = {};
+  row._actions = Object.entries(d.actions).filter(([k, a]) => {
+    if (!actionAllowed(d, ctx, a) || (a.when && !a.when(row, ctx))) return false;
+    const why = a.blocked?.(row, ctx); if (why) blocked[k] = why; return !why;
+  }).map(([k]) => k);
+  if (Object.keys(blocked).length) row._blocked = blocked;
   const locked = d.locked?.(row, ctx);
   row._edit = access(d, ctx, 'edit') && !locked;
   row._delete = access(d, ctx, 'delete') && !locked;
@@ -186,13 +202,16 @@ function resolveFacility(ctx, fields, optional, input, data) {
 }
 export function translate(e, d) {
   if (e instanceof AppError) return e;
+  // A database guard (guards.js) refused a value: answer as the API's own validation does.
+  if (e.code === GUARD_ERROR) return bad('Please check the highlighted fields', { [e.column || 'form']: e.message });
   if (e.code === '23505') return conflict(d?.duplicate ?? 'This record already exists');
   if (e.code === '23503') return conflict('This record is used elsewhere, so it cannot be deleted. Deactivate it instead.');
   return e;
 }
+/** Fields a user may fill in. `platformEdit` fields (a customer's plan, for example) only the platform team can change. */
 const formFields = (d, ctx, mode) => {
   const only = isClient(ctx) && d.portal[ctx.portal]?.fields;
-  return Object.fromEntries(Object.entries(d.fields).filter(([k, x]) => x.form !== false && !(x.staffHidden && !isClient(ctx)) && (mode === 'create' || !x.create) && (!only || only.includes(k))));
+  return Object.fromEntries(Object.entries(d.fields).filter(([k, x]) => x.form !== false && !(x.staffHidden && !isClient(ctx)) && !(x.platformEdit && ctx.portal !== 'platform') && (mode === 'create' || !x.create) && (!only || only.includes(k))));
 };
 const columnsOnly = (d, data) => Object.fromEntries(Object.entries(data).filter(([k]) => k === 'facility_id' || (d.fields[k] && !d.fields[k].virtual)));
 
@@ -268,6 +287,7 @@ export function act(ctx, d, id, name, input) {
   return tx(() => {
     const row = hydrate(d, find(ctx, d, id), { keepSecrets: true });
     if (a.when && !a.when(row, ctx)) throw conflict('This step is not available in the current status');
+    const why = a.blocked?.(row, ctx); if (why) throw conflict(why);
     return { ok: true, ...(a.run(ctx, row, checkInput(ctx, a.fields ?? {}, input)) ?? {}) };
   });
 }
@@ -299,7 +319,7 @@ export function describe(ctx) {
     const creatable = formFields(d, ctx, 'create'); const hide = isClient(ctx) ? d.portal[ctx.portal]?.hide ?? [] : [];
     const fields = Object.fromEntries(Object.entries(d.fields).filter(([k, x]) => !hide.includes(k) && !(x.secret && x.form === false)));
     out[d.name] = {
-      title: d.title, plural: d.plural, module: d.module, scope: d.scope, facilityOptional: Boolean(d.facilityOptional), dateField: d.dateField ?? null, preset: isClient(ctx) ? d.portal[ctx.portal]?.preset : undefined,
+      title: d.title, plural: d.plural, deleteNote: d.deleteNote, module: d.module, scope: d.scope, facilityOptional: Boolean(d.facilityOptional), dateField: d.dateField ?? null, preset: isClient(ctx) ? d.portal[ctx.portal]?.preset : undefined,
       importable: Boolean(d.importable) && !isClient(ctx) && access(d, ctx, 'create'),
       can: Object.fromEntries(['create', 'edit', 'delete', 'export'].map((a) => [a, access(d, ctx, a)])),
       fields: Object.fromEntries(Object.entries(publicFields(fields)).map(([k, x]) => [k, { ...x, form: k in creatable }])),

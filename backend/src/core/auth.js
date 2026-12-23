@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { config } from '../config.js';
 import { db } from './db.js';
-import { AppError, bad, checkPassword, clock, hashPassword, nowIso, otpCode, safeEqual, sha } from './util.js';
+import { AppError, bad, checkPasswordAsync, clock, hashPassword, nowIso, otpCode, safeEqual, sha } from './util.js';
 import { queue } from './notify.js';
 
 const later = (ms) => new Date(clock.now().getTime() + ms).toISOString();
@@ -43,22 +43,26 @@ export function readSession(token) {
   if (!token) return null;
   const s = db.get('SELECT * FROM sessions WHERE token=?', sha(token));
   if (!s || s.expires_at < nowIso()) return null;
-  const user = db.get("SELECT * FROM users WHERE id=? AND status='active'", s.user_id);
-  if (!user || (user.vendor_id && db.val('SELECT status FROM vendors WHERE id=?', user.vendor_id) !== 'active')) return null;
+  // One query for the user, their customer's status and plan: every request runs this, so round trips count.
+  const row = db.get(`SELECT u.*, v.status AS vendor_status_, p.modules AS plan_modules_ FROM users u LEFT JOIN vendors v ON v.id=u.vendor_id
+    LEFT JOIN plans p ON p.id=v.plan_id WHERE u.id=? AND u.status='active'`, s.user_id);
+  if (!row) return null;
+  const { vendor_status_: vendorStatus, plan_modules_: plan, ...user } = row;
+  if (user.vendor_id && vendorStatus !== 'active') return null;
   // Sliding expiry: the session ends after a period without activity.
   const next = later(IDLE[user.portal]);
   if (Date.parse(next) - Date.parse(s.expires_at) > 6e4) db.run('UPDATE sessions SET expires_at=? WHERE token=?', next, s.token);
-  return { user, session: s };
+  return { user, session: s, plan: plan ?? null };
 }
 export const endSession = (token) => token && db.run('DELETE FROM sessions WHERE token=?', sha(token));
 export const endUserSessions = (userId) => db.run('DELETE FROM sessions WHERE user_id=?', userId);
 
-export function passwordLogin(email, password) {
+export async function passwordLogin(email, password) {
   const key = String(email ?? '').trim().toLowerCase();
   if (!key || !password) throw bad('Enter your email and password');
   rateLimit(`login:${key}`, 10, 15);
   const user = db.get("SELECT * FROM users WHERE email=? AND portal IN ('staff','platform') AND status='active' AND password_hash IS NOT NULL", key);
-  if (!user || !checkPassword(String(password), user.password_hash)) throw new AppError(401, 'Email or password is not correct');
+  if (!(await checkPasswordAsync(String(password), user?.password_hash)) || !user) throw new AppError(401, 'Email or password is not correct');
   if (user.vendor_id && db.val('SELECT status FROM vendors WHERE id=?', user.vendor_id) !== 'active') throw new AppError(403, 'This account is suspended. Contact support.');
   db.run('DELETE FROM rate_limits WHERE key=?', `login:${key}`);
   return user;

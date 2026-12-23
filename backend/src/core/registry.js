@@ -3,13 +3,16 @@ import { JSON_TYPES } from '../../../shared/fields.js';
 import crypto from 'node:crypto';
 import { config } from '../config.js';
 import { db, generatedIds } from './db.js';
+import { guardsSql } from './guards.js';
 import { SYSTEM_IDS, functionsSql } from './system-tables.sql.js';
 
 export const resources = {};
 /**
  * scope: 'facility' (default) | 'vendor' | 'platform'
  * fields flags: form:false = server-managed, create:true = only on create, virtual:true = input only (no column),
- *               list = table column, filter = filterable, secret = never returned
+ *               list = table column, filter = filterable, secret = never returned,
+ *               serverOptional = required in forms, but the server may save it empty (the database guard allows that),
+ *               serverMin / serverMax = the wider range the server itself may save
  */
 export function resource(name, def) {
   const d = { name, table: name, scope: 'facility', module: name, label: 't.id', search: [], actions: {}, bulk: {}, hooks: {}, portal: {}, sort: 't.id DESC', ...def };
@@ -46,13 +49,18 @@ export function syncSchema(extraSql = '') {
     if (d.scope === 'facility') out.push(`CREATE INDEX IF NOT EXISTS ix_${d.table}_scope ON ${d.table}(vendor_id, facility_id);`);
     for (const [i, u] of (d.unique ?? []).entries()) out.push(`CREATE UNIQUE INDEX IF NOT EXISTS ux_${d.table}_${i} ON ${d.table}(${u});`);
   }
-  out.push(extraSql, LOCK_DOWN);
+  // Validation triggers generated from the same field rules as the API (see guards.js).
+  out.push(guardsSql(resources, patternWorks), extraSql, LOCK_DOWN);
   for (const t of SYSTEM_IDS) generatedIds.add(t);
   const sql = out.join('\n'); const hash = crypto.createHash('sha256').update(sql).digest('hex');
   let current = null; try { current = db.val("SELECT value FROM schema_meta WHERE key='schema'"); } catch { /* first run: no table yet */ }
   if (current === hash) return;
   db.exec(`BEGIN; SELECT pg_advisory_xact_lock(7202); ${sql}
 INSERT INTO schema_meta VALUES ('schema', '${hash}') ON CONFLICT (key) DO UPDATE SET value=excluded.value; COMMIT;`);
+}
+/** Whether Postgres accepts a field's text pattern. The pattern is sent as a parameter, never as SQL text. */
+function patternWorks(pattern) {
+  try { db.val("SELECT '' ~ ?", pattern); return true; } catch { console.warn(`Pattern left to the API only: ${pattern}`); return false; }
 }
 // Supabase publishes the public schema through its web API. The app connects as the owner, so it is not affected,
 // but the API keys must not reach any table.

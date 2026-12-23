@@ -1,7 +1,8 @@
 // Resident lifecycle: enquiry → booking → check-in → stay → notice → check-out → settlement. Also fee plans and recurring billing.
 import { f } from '../../../shared/fields.js';
 import { resource } from '../core/registry.js';
-import { db } from '../core/db.js';
+import { db, tx } from '../core/db.js';
+import { withErasure } from '../core/guards.js';
 import { change, insert, load, transition } from '../core/engine.js';
 import { activity } from '../core/context.js';
 import { checkOtp, endUserSessions, issueOtp } from '../core/auth.js';
@@ -390,7 +391,9 @@ function moveRecords(residentId, facilityId) {
 export const requestRulesOtp = (ctx, stayId) => { const a = db.get("SELECT * FROM allotments WHERE id=? AND status='active'", stayId); if (!a || !ctx.residentIds.includes(a.resident_id)) throw bad('Stay not found'); return issueOtp(ctx.user.phone, `rules:${a.id}`, { vendorId: ctx.vendorId, text: 'Use {code} to accept the hostel rules.' }); };
 
 /** Removes personal data of people who left or asked long ago (NFR-03). Financial records are kept. */
-export function runRetention(ctx, facilityId, deleteFile) {
+/** The privacy clean-up. The database guards let it blank required personal fields, and only it (see guards.js). */
+export const runRetention = (ctx, facilityId, deleteFile) => tx(() => withErasure(db, () => retain(ctx, facilityId, deleteFile)));
+function retain(ctx, facilityId, deleteFile) {
   // Face templates are only for checking in: they are deleted as soon as the resident has left.
   for (const x of db.all("SELECT p.resident_id FROM face_profiles p JOIN residents r ON r.id=p.resident_id WHERE r.facility_id=? AND r.status='exited'", facilityId)) {
     if (deleteFaceProfile(x.resident_id)) logFace(ctx, { facility_id: facilityId, resident_id: x.resident_id, action: 'delete', status: 'deleted', reason: 'Resident left the hostel' });

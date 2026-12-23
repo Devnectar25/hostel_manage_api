@@ -92,7 +92,7 @@ export async function render(format, title, subtitle, cols, rows) {
 
 /** Branded one-page document for invoices, receipts, statements and settlements. */
 export function letter({ vendor, facility, logo, title, meta, table, totals, notes }) {
-  const doc = new PDFDocument({ size: 'A4', margin: 48 }); const done = collect(doc); const color = /^#[0-9a-f]{6}$/i.test(vendor.brand_color ?? '') ? vendor.brand_color : '#34b3ea'; const W = doc.page.width - 96;
+  const doc = new PDFDocument({ size: 'A4', margin: 48 }); const done = collect(doc); const color = /^#[0-9a-f]{6}$/i.test(vendor.brand_color ?? '') ? vendor.brand_color : '#1557c7'; const W = doc.page.width - 96;
   doc.rect(0, 0, doc.page.width, 8).fill(color); let left = 48;
   if (logo) { try { doc.image(logo, 48, 34, { fit: [48, 48] }); left = 106; } catch { /* unsupported logo type: fall back to text */ } }
   doc.fillColor('#111').font('Helvetica-Bold').fontSize(16).text(pdfText(facility.legal_entity || vendor.name), left, 36, { width: 300 });
@@ -104,6 +104,33 @@ export function letter({ vendor, facility, logo, title, meta, table, totals, not
   row(table.cols.map((c) => c.label), true); table.rows.forEach((r) => row(r)); doc.moveDown(0.8);
   for (const [k, v, strong] of totals) { const y = doc.y; doc.font(strong ? 'Helvetica-Bold' : 'Helvetica').fontSize(strong ? 11 : 9.5).fillColor('#111').text(pdfText(k), 280, y, { width: 150, align: 'right' }); doc.text(pdfText(v), 435, y, { width: W + 48 - 435, align: 'right' }); doc.y = y + (strong ? 18 : 15); }
   if (notes) doc.moveDown(1.5).font('Helvetica').fontSize(8.5).fillColor('#666').text(pdfText(notes), 48, doc.y, { width: W });
+  doc.end(); return done;
+}
+/** A visitor pass the size of a postcard (A6): who the visitor is, whom they visit, until when, and the QR code
+ * the guard scans again at the gate when they leave. */
+export function visitorPassPdf({ vendor, facility, logo, v, qr, photo }) {
+  const doc = new PDFDocument({ size: 'A6', margin: 22 }); const done = collect(doc); const color = /^#[0-9a-f]{6}$/i.test(vendor.brand_color ?? '') ? vendor.brand_color : '#1557c7';
+  const PW = doc.page.width; const W = PW - 44;
+  doc.rect(0, 0, PW, 6).fill(color); let left = 22;
+  if (logo) { try { doc.image(logo, 22, 18, { fit: [30, 30] }); left = 58; } catch { /* unsupported logo type */ } }
+  doc.fillColor('#172b3c').font('Helvetica-Bold').fontSize(11).text(pdfText(vendor.name), left, 20, { width: W - (left - 22) });
+  doc.font('Helvetica').fontSize(7.5).fillColor('#64748b').text(pdfText([facility.name, facility.city].filter(Boolean).join(', ')), left, doc.y, { width: W - (left - 22) });
+  doc.font('Helvetica-Bold').fontSize(13).fillColor(color).text('VISITOR PASS', 22, 58, { width: W, align: 'center', characterSpacing: 1.5 });
+  const size = 128; const top = 80; doc.image(qr, (PW - size) / 2, top, { width: size, height: size });
+  doc.font('Helvetica-Bold').fontSize(14).fillColor('#172b3c').text(pdfText(v.pass_code), 22, top + size + 4, { width: W, align: 'center', characterSpacing: 1 });
+  let y = top + size + 26; const photoSize = 46;
+  if (photo) { try { doc.image(photo, 22, y, { fit: [photoSize, photoSize] }); doc.rect(22, y, photoSize, photoSize).lineWidth(0.5).stroke('#e5edf3'); } catch { photo = null; } }
+  const tx = photo ? 22 + photoSize + 10 : 22; const tw = W - (tx - 22);
+  doc.font('Helvetica-Bold').fontSize(12).fillColor('#172b3c').text(pdfText(v.name), tx, y + 2, { width: tw });
+  doc.font('Helvetica').fontSize(8).fillColor('#64748b').text(pdfText([v.phone, v.kind === 'service' ? v.company : v.relation].filter(Boolean).join('  |  ')), tx, doc.y + 1, { width: tw });
+  y = Math.max(doc.y, photo ? y + photoSize : 0) + 8;
+  const rows = [
+    v.kind === 'service' ? ['Host', v.host_id__label] : ['Visiting', v.resident_id__label], v.kind === 'service' && ['Purpose', v.purpose],
+    ['Date', fmtDate(v.visit_date)], v.in_at ? ['Checked in', fmtDateTime(v.in_at)] : v.from_time && ['Time', `${v.from_time} to ${v.to_time}`],
+    v.due_out && ['Leave by', fmtDateTime(v.due_out)], v.area && ['Allowed area', v.area],
+  ].filter((r) => r && r[1]);
+  for (const [k, val] of rows) { doc.font('Helvetica').fontSize(8).fillColor('#64748b').text(pdfText(k), 22, y, { width: 70 }); doc.font('Helvetica-Bold').fillColor('#172b3c').text(pdfText(val), 96, y, { width: W - 74 }); y = Math.max(doc.y, y + 11) + 3; }
+  doc.font('Helvetica').fontSize(7).fillColor('#64748b').text('Keep this pass with you. Show it at the gate when you leave so the guard can scan it.', 22, doc.page.height - 40, { width: W, align: 'center' });
   doc.end(); return done;
 }
 export const rs = (p) => `Rs. ${inr(p ?? 0)}`;

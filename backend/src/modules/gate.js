@@ -149,6 +149,57 @@ resource('saved_visitors', {
   title: 'Approved visitor', plural: 'Approved visitors', module: 'visitors', label: 't.name', search: ['resident_id', 'phone'], unique: ['resident_id, phone'], duplicate: 'This visitor is already saved', portal: { resident: { view: true, create: true, edit: true, delete: true, fields: ['name', 'phone', 'relation', 'gender'] } },
   fields: { resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true }), name: f.text('Name', { required: true, list: true }), phone: f.phone('Mobile', { required: true, list: true }), relation: f.text('Relation', { required: true, default: 'Parent', list: true }), gender: f.select('Gender', GENDERS, { required: true }) },
 });
+/* ---------- what the gate allows right now ----------
+   Each rule returns the reason something is not allowed (or null). The same functions hide buttons and options in the app
+   before anyone presses them (GET /gate/now, `blocked` on actions, the break resident list) and enforce the rule here. */
+const minutesOf = (hhmm) => { const [h, m] = String(hhmm).split(':').map(Number); return h * 60 + m; };
+const nowMinutes = () => minutesOf(timeOf(clock.now()));
+/** Gate hours (Settings › Gate and stay). `shut` between closing and opening time. */
+export function gateHours(vendorId, facilityId) {
+  const g = getSettings(vendorId, facilityId, 'general'); const t = timeOf(clock.now());
+  const shut = g.gate_open < g.gate_close ? t > g.gate_close || t < g.gate_open : t > g.gate_close && t < g.gate_open;
+  return { shut, open: g.gate_open, close: g.gate_close };
+}
+/** Whether a break can start now, and the longest it can be: within break hours, and back before the gate closes. */
+export function breakWindow(vendorId, facilityId) {
+  const gate = gateHours(vendorId, facilityId); const rules = getSettings(vendorId, facilityId, 'breaks');
+  const base = { from: rules.from, until: rules.until, gate };
+  const from = minutesOf(rules.from), until = minutesOf(rules.until), cur = nowMinutes();
+  const open = from < until ? cur >= from && cur < until : from > until ? cur >= from || cur < until : true;
+  if (!open) return { ...base, ok: false, why: `Breaks are allowed only from ${rules.from} to ${rules.until}` };
+  if (gate.shut) return { ...base, ok: false, why: `The gate is closed from ${gate.close} to ${gate.open}` };
+  const toUntil = from === until ? Infinity : (until - cur + 1440) % 1440; const toClose = (minutesOf(gate.close) - cur + 1440) % 1440;
+  const max = Math.min(rules.max_minutes, toUntil, toClose); const by = toClose < toUntil ? gate.close : rules.until;
+  if (max < 5) return { ...base, ok: false, why: `Everyone must be back by ${by}, so no break can start now` };
+  return { ...base, ok: true, max, by };
+}
+/** Why this resident cannot take a break now (status, already out, the hostel's daily limits), or null. Also returns the minutes left today. */
+export function breakBlock(ctx, r, rules = getSettings(ctx.vendorId, r.facility_id, 'breaks')) {
+  if (!r || !['active', 'notice'].includes(r.status)) return { why: 'Not staying here now' };
+  if (db.get("SELECT 1 x FROM breaks WHERE resident_id=? AND status='out'", r.id)) return { why: 'Already out on a break' };
+  if (db.get("SELECT 1 x FROM leaves WHERE resident_id=? AND status='out'", r.id)) return { why: 'Away on leave' };
+  const day = db.all("SELECT out_at, back_at FROM breaks WHERE resident_id=? AND status='back' AND out_at>=? ORDER BY out_at", r.id, at(today(), '00:00').toISOString());
+  if (rules.max_per_day && day.length >= rules.max_per_day) return { why: `Used all ${rules.max_per_day} ${rules.max_per_day === 1 ? 'break' : 'breaks'} for today` };
+  const used = day.reduce((n, b) => n + Math.max(0, Math.round((new Date(b.back_at) - new Date(b.out_at)) / 6e4)), 0);
+  const rest = rules.max_minutes_day ? rules.max_minutes_day - used : Infinity;
+  if (rest < 5) return { why: `Used all ${rules.max_minutes_day} minutes of breaks today` };
+  const last = day.at(-1)?.back_at; const next = last && new Date(new Date(last).getTime() + rules.gap_minutes * 6e4);
+  if (rules.gap_minutes && next > clock.now()) return { why: `Next break from ${timeOf(next)}` };
+  if (rules.block_after_late) {
+    const late = db.val('SELECT COUNT(*) FROM breaks WHERE resident_id=? AND late=1 AND out_at>=?', r.id, addMinutes(nowIso(), -30 * 1440));
+    if (late >= rules.block_after_late) return { why: `Back late ${late} times in 30 days, breaks stopped` };
+  }
+  return { why: null, rest };
+}
+/** Why a visitor cannot be checked in right now (another day, gate closed, outside visiting hours or the pass's time), or null. */
+function checkInBlock(r) {
+  if (r.visit_date !== today()) return `Visit is for ${fmtDate(r.visit_date)}`;
+  const gate = gateHours(r.vendor_id, r.facility_id); if (gate.shut) return `Gate closed until ${gate.open}`;
+  const t = timeOf(clock.now());
+  if (r.kind === 'guest') { const s = getSettings(r.vendor_id, r.facility_id, 'visitors'); if (t < s.from) return `Visiting hours start at ${s.from}`; if (t > s.to) return `Visiting hours ended at ${s.to}`; }
+  if (r.prereg) { const start = hhmm(Math.max(mins(r.from_time) - 30, 0)); if (t < start) return `Pass valid from ${start}`; if (t > r.to_time) return `Pass ended at ${r.to_time}`; }
+  return null;
+}
 function visitRules(ctx, v) {
   const s = getSettings(ctx.vendorId, v.facility_id, 'visitors');
   if (v.phone && db.get('SELECT 1 x FROM visitor_blacklist WHERE facility_id=? AND phone=?', v.facility_id, v.phone)) throw conflict('This visitor is on the blacklist and cannot enter');
@@ -164,7 +215,7 @@ const isGuest = { kind: 'guest' };
 const passUrl = (code) => `${config.publicUrl}/api/pass/${code}`;
 resource('visitors', {
   title: 'Visitor', plural: 'Visitors', module: 'visitors', label: "t.name||' – '||t.visit_date", search: ['resident_id', 'phone', 'company'], dateField: 'visit_date', sort: 't.visit_date DESC, t.id DESC', no: ['edit', 'delete'],
-  portal: { resident: { view: true, create: true, fields: ['name', 'phone', 'gender', 'relation', 'visit_date', 'from_time', 'to_time', 'save'], preset: { kind: 'guest' } }, parent: { view: true } }, present: codeFor('visitors', 'VS-'),
+  portal: { resident: { view: true, create: true, fields: ['name', 'phone', 'gender', 'relation', 'visit_date', 'from_time', 'to_time', 'save'], preset: { kind: 'guest' } }, parent: { view: true } }, present: visitorPass,
   fields: {
     kind: f.select('Visitor type', [{ value: 'guest', label: 'Resident’s guest' }, { value: 'service', label: 'Service visitor' }], { default: 'guest', list: true, filter: true }), name: f.text('Visitor name', { required: true, list: true }), phone: f.phone('Visitor mobile', { required: true, list: true }),
     resident_id: f.ref('Visiting', 'residents', { list: true, filter: true, required: true, when: isGuest }), relation: f.text('Relation', { required: true, when: isGuest, list: true, optionsFrom: 'relations' }), gender: f.select('Gender', GENDERS, { required: true, when: isGuest }),
@@ -178,15 +229,17 @@ resource('visitors', {
       const client = isClient(ctx); d.kind = client ? 'guest' : d.kind ?? 'guest';
       if (d.kind === 'guest' && !['active', 'notice'].includes(db.val('SELECT status FROM residents WHERE id=?', d.resident_id))) throw fieldError('resident_id', 'This resident is not staying here now');
       const s = visitRules(ctx, d); d.visit_date = client ? d.visit_date : today();
+      if (!client) { const gate = gateHours(ctx.vendorId, d.facility_id); if (gate.shut) throw conflict(`The gate is closed from ${gate.close} to ${gate.open}. Visitors can come in from ${gate.open}.`); }
       if (client) {
         if (!d.visit_date || d.visit_date < today()) throw fieldError('visit_date', 'Choose today or a later date'); if (d.visit_date > addDays(today(), 60)) throw fieldError('visit_date', 'Choose a date within 60 days');
         if (!d.from_time || !d.to_time) throw fieldError(d.from_time ? 'to_time' : 'from_time', 'Enter the visiting time'); if (d.from_time < s.from || d.to_time > s.to || d.to_time <= d.from_time) throw fieldError('from_time', `Visiting hours are ${s.from} to ${s.to}`);
         return { kind: 'guest', status: 'expected', prereg: true, code: randomCode(), area: s.areas.join(', '), overstay: false };
       }
-      if (d.kind === 'service') return { status: 'approved', overstay: false, visit_date: d.visit_date };
+      // Every visitor gets a pass code: it is printed or shown as a QR code and scanned again when they leave.
+      if (d.kind === 'service') return { status: 'approved', overstay: false, visit_date: d.visit_date, code: randomCode() };
       if (!d.photo) throw fieldError('photo', 'Take the visitor’s photo'); if (!d.id_type || !d.id_number) throw fieldError('id_number', 'Record the visitor’s ID');
       const known = db.get('SELECT 1 x FROM saved_visitors WHERE resident_id=? AND phone=?', d.resident_id, d.phone);
-      return { kind: 'guest', status: known ? 'approved' : 'waiting', visit_date: d.visit_date, area: d.area ?? s.areas.join(', '), overstay: false };
+      return { kind: 'guest', status: known ? 'approved' : 'waiting', visit_date: d.visit_date, area: d.area ?? s.areas.join(', '), overstay: false, code: randomCode() };
     },
     created(ctx, v, d) {
       if (v.kind !== 'guest') return;
@@ -200,20 +253,66 @@ resource('visitors', {
     deny: { label: 'Do not allow', tone: 'danger', staff: false, portals: ['resident'], when: (r) => r.status === 'waiting', run(ctx, r) { transition(ctx, 'visitors', r, { status: 'rejected' }, 'Rejected by resident'); tellStaff(ctx, r.facility_id, 'visitors', 'create', 0, 'visitor_update', { visitor: r.name, status: 'rejected by the resident', time: timeOf(nowIso()) }, '/gate'); } },
     cancel: { label: 'Cancel', portals: ['resident'], staff: false, confirm: true, when: (r) => r.status === 'expected', run: (ctx, r) => { transition(ctx, 'visitors', r, { status: 'cancelled' }, 'Cancelled'); } },
     check_in: {
-      label: 'Check in', tone: 'success', when: (r) => ['approved', 'expected'].includes(r.status),
+      label: 'Check in', tone: 'success', when: (r) => ['approved', 'expected'].includes(r.status), blocked: (r) => checkInBlock(r),
       run(ctx, r) {
         const s = visitRules(ctx, r); const t = timeOf(clock.now());
-        if (r.visit_date !== today()) throw conflict(`This visit is for ${fmtDate(r.visit_date)}`);
-        if (r.kind === 'guest' && (t < s.from || t > s.to)) throw conflict(`Visiting hours are ${s.from} to ${s.to}`);
-        if (r.prereg && (t < hhmm(Math.max(mins(r.from_time) - 30, 0)) || t > r.to_time)) throw conflict(`This pass is valid from ${r.from_time} to ${r.to_time}`);
         const ends = r.kind === 'guest' ? at(today(), r.prereg && r.to_time < s.to ? r.to_time : s.to).toISOString() : null; const longest = addMinutes(nowIso(), s.max_minutes);
-        transition(ctx, 'visitors', r, { status: 'inside', in_at: nowIso(), due_out: ends && ends < longest ? ends : longest }, 'Checked in');
-        if (r.resident_id) tell(ctx, r.resident_id, 'visitor_update', { visitor: r.name, status: 'checked in', time: t }, { link: '/visitors' }); return { message: `${r.name} checked in. Allowed area: ${r.area ?? 'as directed'}.` };
+        const code = r.code ?? randomCode(); // visitors saved before every visit had a pass get one now
+        transition(ctx, 'visitors', r, { status: 'inside', in_at: nowIso(), due_out: ends && ends < longest ? ends : longest, code }, 'Checked in');
+        if (r.resident_id) tell(ctx, r.resident_id, 'visitor_update', { visitor: r.name, status: 'checked in', time: t }, { link: '/visitors' }); return { message: `${r.name} checked in. Allowed area: ${r.area ?? 'as directed'}.`, pass: `VS-${code}` };
       },
     },
     check_out: { label: 'Check out', when: (r) => r.status === 'inside', run(ctx, r) { const over = nowIso() > r.due_out; transition(ctx, 'visitors', r, { status: 'left', out_at: nowIso(), overstay: over }, over ? 'Checked out after the allowed time' : 'Checked out'); return { message: `${r.name} checked out` }; } },
   },
 });
+/* ---------- breaks: a resident stepping out for a short while ---------- */
+// The guard records the break as the resident leaves. It gets a pass code (BR-…) that is printed on a slip and scanned
+// again when the resident is back. A break counts as going out and coming in on the gate log.
+/** Checks a new break against the gate and break rules (Settings › Breaks). Throws a field error naming the rule. */
+function checkBreakRules(ctx, r, d) {
+  const win = breakWindow(ctx.vendorId, r.facility_id); if (!win.ok) throw fieldError('resident_id', win.why);
+  const block = breakBlock(ctx, r); if (block.why) throw fieldError('resident_id', `${r.name}: ${block.why.charAt(0).toLowerCase()}${block.why.slice(1)}`);
+  const most = Math.min(win.max, block.rest);
+  if (d.minutes > most) throw fieldError('minutes', most === block.rest ? `${r.name} has ${most} minutes of breaks left today` : `A break can be at most ${most} minutes now (back by ${win.by})`);
+}
+resource('breaks', {
+  title: 'Break', plural: 'Breaks', module: 'breaks', label: "(SELECT name FROM residents WHERE id=t.resident_id)||' – break'", search: ['resident_id', 'reason'], dateField: 'out_at', sort: 't.out_at DESC, t.id DESC', no: ['edit', 'delete'],
+  portal: { resident: { view: true }, parent: { view: true } }, present: (row) => { const code = db.val('SELECT code FROM breaks WHERE id=?', row.id); if (code) row.pass_code = `BR-${code}`; },
+  fields: {
+    resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true }),
+    reason: f.text('Reason', { required: true, list: true, max: 120 }),
+    minutes: f.number('Minutes allowed', { required: true, min: 5, max: 240, integer: true, default: 30 }),
+    status: f.select('Status', ['out', { value: 'back', label: 'Back' }, 'cancelled'], { form: false, list: true, filter: true }),
+    out_at: f.datetime('Went out', { form: false, list: true }), due_back: f.datetime('Back by', { form: false, list: true }), back_at: f.datetime('Came back', { form: false, list: true }),
+    late: f.bool('Late', { form: false, list: true, filter: true }), late_minutes: f.number('Late by (minutes)', { form: false }),
+    code: f.text('', { form: false, secret: true }),
+  },
+  hooks: {
+    before(ctx, d) {
+      const r = residentInfo(d.resident_id);
+      if (!r || !['active', 'notice'].includes(r.status)) throw fieldError('resident_id', 'This resident is not staying here now');
+      checkBreakRules(ctx, r, d);
+      const out = nowIso(); return { status: 'out', out_at: out, due_back: addMinutes(out, d.minutes), late: false, code: randomCode() };
+    },
+    created(ctx, b) { gateLog(ctx, b.resident_id, 'out', 'break'); },
+  },
+  actions: {
+    back: { label: 'Back from break', tone: 'success', when: (r) => r.status === 'out', run: (ctx, r) => ({ message: endBreak(ctx, r, 'pass') }) },
+    cancel: { label: 'Cancel break', confirm: 'Cancel this break? Use this if the resident did not go out.', when: (r) => r.status === 'out', run(ctx, r) { transition(ctx, 'breaks', r, { status: 'cancelled', back_at: nowIso() }, 'Cancelled'); gateLog(ctx, r.resident_id, 'in', 'break'); return { message: 'Break cancelled' }; } },
+  },
+});
+/** Closes a break when the resident is back, whether the guard scanned the break slip or the resident's ID. */
+export function endBreak(ctx, b, method) {
+  const mins = Math.round((clock.now() - new Date(b.due_back)) / 6e4); const late = mins > getSettings(ctx.vendorId, b.facility_id, 'breaks').grace_minutes;
+  transition(ctx, 'breaks', b, { status: 'back', back_at: nowIso(), late, late_minutes: late ? mins : 0 }, late ? `Back ${mins} minutes late` : 'Back from break'); gateLog(ctx, b.resident_id, 'in', method);
+  return late ? `Back from break, ${mins} minutes late` : 'Back from break';
+}
+
+/** The visitor's pass code (VS-…): shown to staff for every visit, and to residents for the visits they invited. */
+function visitorPass(row, ctx) {
+  const code = db.val('SELECT code FROM visitors WHERE id=?', row.id);
+  if (code && (!isClient(ctx) || row.prereg)) row.pass_code = `VS-${code}`;
+}
 export function runVisitors(ctx, facilityId) {
   for (const v of db.all("SELECT * FROM visitors WHERE facility_id=? AND status='inside' AND COALESCE(overstay,0)=0 AND due_out<?", facilityId, nowIso())) { transition(ctx, 'visitors', v, { overstay: true }, 'Overstayed', { action: 'overstay' }); tellStaff(ctx, facilityId, 'visitors', 'edit', 0, 'visitor_update', { visitor: v.name, status: 'has overstayed', time: timeOf(nowIso()) }, '/r/visitors'); }
   for (const v of db.all("SELECT * FROM visitors WHERE facility_id=? AND status IN ('expected','waiting','approved') AND visit_date<?", facilityId, today())) change(ctx, 'visitors', v.id, { status: 'expired' });
@@ -318,12 +417,12 @@ function finish(ctx, r) {
 /* ---------- gate scanner ---------- */
 export const residentQr = (id) => `RS-${id}-${sha(`resident:${id}`).slice(0, 16)}`;
 export function readResidentQr(code) { const [, id, sig] = /^RS-(\d+)-([0-9a-f]{16})$/.exec(code) ?? []; return id && safeEqual(sig, sha(`resident:${id}`).slice(0, 16)) ? Number(id) : null; }
-const KINDS = { LV: ['leaves', 'leave'], VS: ['visitors', 'visitors'], GH: ['guest_bookings', 'guesthouse'] };
+const KINDS = { LV: ['leaves', 'leave'], VS: ['visitors', 'visitors'], GH: ['guest_bookings', 'guesthouse'], BR: ['breaks', 'breaks'] };
 /** What the public pass page shows for a visitor or guest house code. Null if the pass is unknown or used up. */
 export function publicPass(raw) {
   const [, prefix, value] = /^(VS|GH)-([A-Z0-9]{6,20})$/.exec(String(raw)) ?? []; if (!prefix) return null;
-  const row = prefix === 'VS' ? db.get("SELECT name, visit_date AS day, from_time||' to '||to_time AS hours, facility_id FROM visitors WHERE code=? AND status IN ('expected','inside')", value) : db.get("SELECT guests::jsonb->0->>'name' AS name, from_date AS day, to_date AS until, facility_id FROM guest_bookings WHERE code=? AND status IN ('confirmed','checked_in')", value);
-  return row && { title: prefix === 'VS' ? 'Visitor pass' : 'Guest house pass', name: row.name, when: row.until ? `${fmtDate(row.day)} to ${fmtDate(row.until)}` : `${fmtDate(row.day)}, ${row.hours}`, ...db.get('SELECT name facility, address, city, contact_phone phone FROM facilities WHERE id=?', row.facility_id) };
+  const row = prefix === 'VS' ? db.get("SELECT name, visit_date AS day, from_time||' to '||to_time AS hours, in_at, due_out, facility_id FROM visitors WHERE code=? AND status IN ('expected','approved','waiting','inside')", value) : db.get("SELECT guests::jsonb->0->>'name' AS name, from_date AS day, to_date AS until, facility_id FROM guest_bookings WHERE code=? AND status IN ('confirmed','checked_in')", value);
+  return row && { title: prefix === 'VS' ? 'Visitor pass' : 'Guest house pass', name: row.name, when: row.until ? `${fmtDate(row.day)} to ${fmtDate(row.until)}` : row.hours ? `${fmtDate(row.day)}, ${row.hours}` : row.in_at ? `In at ${fmtDateTime(row.in_at)}${row.due_out ? `, leave by ${timeOf(row.due_out)}` : ''}` : fmtDate(row.day), ...db.get('SELECT name facility, address, city, contact_phone phone FROM facilities WHERE id=?', row.facility_id) };
 }
 /** Looks up a scanned pass. Returns the matching resource, record id and a summary for the guard. */
 export function scan(ctx, raw) {
@@ -332,11 +431,12 @@ export function scan(ctx, raw) {
   if (rid) {
     const r = db.get("SELECT id, name, facility_id, photo, status FROM residents WHERE id=? AND vendor_id=? AND status IN ('active','notice')", rid, ctx.vendorId);
     if (!r || !ctx.facilityIds.includes(r.facility_id)) throw bad('This resident does not stay here');
-    const leave = db.get("SELECT id, status FROM leaves WHERE resident_id=? AND (status='out' OR (status='approved' AND from_at<=?)) ORDER BY id DESC LIMIT 1", rid, addMinutes(nowIso(), 120));
+    const leave = db.get("SELECT id, status FROM leaves WHERE resident_id=? AND (status='out' OR (status='approved' AND from_at<=? AND to_at>=?)) ORDER BY id DESC LIMIT 1", rid, addMinutes(nowIso(), 120), nowIso());
     const last = db.val('SELECT direction FROM gate_logs WHERE resident_id=? ORDER BY id DESC LIMIT 1', rid);
-    return { kind: 'resident', id: rid, name: r.name, room: residentInfo(rid).room, photo: r.photo, leave: leave ?? null, next: last === 'out' ? 'in' : 'out' };
+    const gate = gateHours(ctx.vendorId, r.facility_id); // while the gate is shut only coming in (or an approved leave) is offered
+    return { kind: 'resident', id: rid, name: r.name, room: residentInfo(rid).room, photo: r.photo, leave: leave ?? null, next: last === 'out' || (gate.shut && !leave) ? 'in' : 'out', gate };
   }
-  const [, prefix, value] = /^(LV|VS|GH)-([A-Z0-9]{6,20})$/i.exec(code) ?? [];
+  const [, prefix, value] = /^(LV|VS|GH|BR)-([A-Z0-9]{6,20})$/i.exec(code) ?? [];
   if (!prefix) throw bad('This code was not recognised');
   const [name] = KINDS[prefix.toUpperCase()];
   const row = db.get(`SELECT id, facility_id FROM ${name} WHERE vendor_id=? AND code=?`, ctx.vendorId, value.toUpperCase());
@@ -349,9 +449,11 @@ export function logResident(ctx, residentId, direction, method = 'qr') {
   if (!['in', 'out'].includes(direction)) throw bad('Choose in or out');
   const leave = direction === 'in' && db.get("SELECT * FROM leaves WHERE resident_id=? AND status='out' ORDER BY id DESC LIMIT 1", residentId);
   if (leave) return { message: `${r.name}: ${returnFromLeave(ctx, leave, method).toLowerCase()}`, late: false };
+  const onBreak = direction === 'in' && db.get("SELECT * FROM breaks WHERE resident_id=? AND status='out' ORDER BY id DESC LIMIT 1", residentId);
+  if (onBreak) return { message: `${r.name}: ${endBreak(ctx, onBreak, method).toLowerCase()}`, late: Boolean(onBreak.late) };
   const pass = direction === 'out' && db.get("SELECT * FROM leaves WHERE resident_id=? AND status='approved' AND from_at<=? AND to_at>=? LIMIT 1", residentId, nowIso(), nowIso());
   if (pass) { leaveStarted(ctx, pass, method); return { message: `${r.name} left on approved leave`, late: false }; }
-  const g = getSettings(ctx.vendorId, r.facility_id, 'general'); const t = timeOf(clock.now()); const shut = g.gate_open < g.gate_close ? t > g.gate_close || t < g.gate_open : t > g.gate_close && t < g.gate_open;
+  const gate = gateHours(ctx.vendorId, r.facility_id); const shut = gate.shut; const g = { gate_open: gate.open, gate_close: gate.close };
   if (direction === 'out' && shut) throw conflict(`The gate is closed from ${g.gate_close} to ${g.gate_open}. An approved leave pass is needed.`);
   gateLog(ctx, residentId, direction, method);
   if (direction === 'in' && shut) notify({ vendorId: ctx.vendorId, facilityId: r.facility_id, event: 'late_return', users: staffWith(ctx.vendorId, r.facility_id, 'leave', 'approve', 1), data: { name: r.name, room: r.room, to: g.gate_close } });

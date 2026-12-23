@@ -24,6 +24,16 @@ export const SETTINGS = {
     grace_minutes: f.number('Late return grace (minutes)', { default: 30, min: 0, integer: true }),
     late_fine: f.bool('Raise a fine for late return', { default: false }),
   } },
+  breaks: { label: 'Breaks', fields: {
+    from: f.time('Breaks allowed from', { default: '06:00' }),
+    until: f.time('Everyone back from breaks by', { default: '22:00', help: 'No break starts outside these hours, and no break may run past the second time.' }),
+    max_minutes: f.number('Longest break (minutes)', { default: 60, min: 5, max: 240, integer: true }),
+    max_per_day: f.number('Breaks per resident per day', { default: 3, min: 0, max: 20, integer: true, help: '0 means no limit.' }),
+    max_minutes_day: f.number('Total break time per resident per day (minutes)', { default: 120, min: 0, max: 960, integer: true, help: '0 means no limit.' }),
+    gap_minutes: f.number('Wait between two breaks (minutes)', { default: 0, min: 0, max: 240, integer: true }),
+    grace_minutes: f.number('Late return grace (minutes)', { default: 5, min: 0, max: 60, integer: true }),
+    block_after_late: f.number('Stop breaks after this many late returns in 30 days', { default: 0, min: 0, max: 30, integer: true, help: '0 means never stop breaks.' }),
+  } },
   attendance: { label: 'Attendance', fields: {
     modes: f.multi('Modes in use', [{ value: 'manual', label: 'Manual roll call' }, { value: 'qr', label: 'QR scan' }, { value: 'app', label: 'App check-in' }, { value: 'device', label: 'Biometric device' }], { default: ['manual', 'qr', 'app'] }),
     roll_calls: f.items('Scheduled roll calls', { fields: { name: f.text('Name', { required: true }), time: f.time('Time', { required: true }) }, default: [{ name: 'Night roll call', time: '21:30' }] }),

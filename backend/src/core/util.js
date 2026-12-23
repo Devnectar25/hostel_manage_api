@@ -42,4 +42,15 @@ export const randomCode = (n = 10) => Array.from(crypto.randomBytes(n), (b) => '
 export const sha = (s) => crypto.createHmac('sha256', config.secret).update(String(s)).digest('hex');
 export const safeEqual = (a, b) => { const x = Buffer.from(String(a)); const y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 export const hashPassword = (pw) => { const salt = crypto.randomBytes(16).toString('hex'); return `${salt}:${crypto.scryptSync(pw, salt, 32).toString('hex')}`; };
-export const checkPassword = (pw, stored) => { const [salt, hash] = (stored ?? ':').split(':'); return Boolean(hash) && safeEqual(crypto.scryptSync(pw, salt, 32).toString('hex'), hash); };
+const scryptAsync = (pw, salt) => new Promise((ok, fail) => crypto.scrypt(pw, salt, 32, (e, key) => (e ? fail(e) : ok(key))));
+const DUMMY = `${'0'.repeat(32)}:${'0'.repeat(64)}`;
+/**
+ * The same check without holding up the server: the hash runs on a background thread, so other requests go on while
+ * a password is checked. A missing account is checked against a dummy hash, so the answer takes as long either way
+ * and does not reveal which emails have an account.
+ */
+export async function checkPasswordAsync(pw, stored) {
+  const [salt, hash] = (stored || DUMMY).split(':');
+  const key = (await scryptAsync(pw, salt)).toString('hex');
+  return Boolean(stored) && Boolean(hash) && safeEqual(key, hash);
+}

@@ -21,7 +21,7 @@ resource('fine_types', {
 resource('fines', {
   title: 'Fine', plural: 'Fines', module: 'fines', label: "'Fine #'||t.id", search: ['resident_id', 'reason'], no: ['edit', 'delete'], portal: own,
   fields: {
-    resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true }), type_id: f.ref('Fine type', 'fine_types', { required: true, list: true, filter: true }), amount: f.money('Amount', { min: 100, list: true, help: 'Leave blank to use the standard amount' }),
+    resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true }), type_id: f.ref('Fine type', 'fine_types', { required: true, list: true, filter: true }), amount: f.money('Amount', { min: 100, serverMin: 0, list: true, help: 'Leave blank to use the standard amount' }),
     reason: f.text('Reason', { required: true, list: true }), override_reason: f.text('Why is the amount different?'), status: f.select('Status', ['raised', 'appealed', 'reduced', 'waived', 'upheld'], { form: false, list: true, filter: true }),
     original: f.money('Original amount', { form: false }), appeal: f.textarea('Appeal', { form: false }), appealed: f.bool('Appealed', { form: false }), invoice_id: f.ref('Invoice', 'invoices', { form: false, list: true }), case_id: f.ref('Disciplinary case', 'discipline', { form: false }),
   },
