@@ -3,6 +3,7 @@
 // and no outside service. Images are decoded and measured in memory and never stored.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import jpeg from 'jpeg-js';
 import { FACE, eyeOpenness, headTurn } from '../../../shared/face.js';
@@ -28,7 +29,7 @@ const FILES = {
   'tfjs-backend-wasm-threaded-simd.wasm': new URL('../../node_modules/@tensorflow/tfjs-backend-wasm/dist/tfjs-backend-wasm-threaded-simd.wasm', import.meta.url),
 };
 const MODELS = path.dirname(new URL(FILES['faceres.bin']).pathname);
-const WASM = path.dirname(new URL(FILES['tfjs-backend-wasm.wasm']).pathname);
+const WASM = path.dirname(fileURLToPath(FILES['tfjs-backend-wasm.wasm']));
 /** Stored with every template: templates from a different model cannot be compared and must be registered again. */
 export const MODEL_ID = 'human-3.3.6/faceres';
 

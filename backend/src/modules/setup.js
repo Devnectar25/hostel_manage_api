@@ -147,8 +147,11 @@ resource('rooms', {
   },
 });
 
+/** Whether a hostel (type column) is not for a resident (gender column): women in a boys hostel, men in a girls hostel. */
+export const wrongHostel = (type, gender) => `((${type}='boys' AND ${gender}='female') OR (${type}='girls' AND ${gender}='male'))`;
 resource('beds', {
   title: 'Bed', plural: 'Beds', module: 'facilities', label: "(SELECT number FROM rooms WHERE id=t.room_id)||'-'||t.code", sort: 't.room_id, t.code', importable: true, unique: ['room_id, code'], duplicate: 'This bed already exists in the room',
+  optionsFit: { resident: `NOT EXISTS (SELECT 1 FROM residents p JOIN facilities fa ON fa.id=t.facility_id WHERE p.id=? AND p.vendor_id=t.vendor_id AND ${wrongHostel('fa.type', 'p.gender')})` },
   fields: {
     room_id: f.ref('Room', 'rooms', { required: true, list: true, filter: true }), code: f.text('Bed code', { required: true, max: 10, list: true }),
     status: f.select('Status', ['available', 'occupied', 'reserved', { value: 'maintenance', label: 'Under maintenance' }, 'blocked'], { default: 'available', form: false, list: true, filter: true }),

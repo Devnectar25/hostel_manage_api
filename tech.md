@@ -120,6 +120,63 @@ Attendance history uses the existing endpoints: `GET /api/r/attendance` (records
 - Vercel: the API function bundle is about 68 MB with the models (limit 250 MB), checked with `@vercel/nft`.
 - The first face request on a cold server loads the models (about 1–2 seconds); later ones take ~60 ms per picture.
 
+## Attendance device (Team Office Z-903)
+
+A Windows program on the hostel's network, `device-bridge/`, reads new scans from the device through the vendor SDK and
+sends each one to `POST /api/integrations/attendance` with the device's API key. It makes outgoing connections only. It changes
+the device only when staff ask: to register or delete a face, or to save a name. Fingerprints and faces never leave the device.
+
+- `Sdk.cs`: the SDK calls used. `Probe.cs`: read-only connection test. `Bridge.cs`: the bridge; its settings are listed at
+  the top of the file and live in `dist/bridge.env` (not in git). `build.cmd` builds both with the compiler in Windows.
+- `USERS` links a device user ID to a resident ID. A key works for one facility, so each facility has its own device record.
+- The bridge remembers its place in the device's log. Scans older than 5 minutes are not sent, because the server records
+  the time it receives a scan.
+- Device use "Attendance and gate entry" (`purpose = both`, `deviceVisit` in app.js): in an open roll call, the first scan
+  marks the resident present or late, and checks them in if they were out. Any other scan checks them out, or back in. A
+  second scan within a minute is ignored. `scan` identifies a scan, so one sent twice counts once (table `synced`).
+- With such a device (or a gate device) that has a key, `/my/home` returns it in `checkin.devices`, and the resident's Check in
+  and Check out buttons wait for a scan at the device (`DeviceGate.jsx`). The window lists the devices with their state
+  (`deviceState` in bridge.js): ready, offline, not_linked, or unknown when this server does not run that device.
+- Where a hostel has such a face device with a key (`faceDevice`), no camera is used: `/face/register`, `/face/challenge` and, with
+  face check or selfie on, `/attendance/check-in` refuse and point to the device.
+- Registering a face (`DeviceRegister.jsx`, `POST /api/device-bridge/register`): after consent the server asks `bridge.exe`, on its
+  input, to open the device's face screen (`RemoteEnroll`) for a new user number. The window follows `GET .../register/:id` until the
+  face is on the device, or a minute has passed. The server then links the number to the resident in `USERS`, and records consent in
+  `face_profiles` with status `device` and no samples. A face that is already on the device can be linked by its number. While the
+  device's face screen is open it answers nothing else, so scans wait until it closes.
+- After registering, the resident's name is saved on the device beside the number it was given (`SetUserName1`). A name the device
+  already has is kept. For people registered earlier, staff use Face ID › menu › Save name on device (`POST .../register/:id/name`).
+  Names are never printed or logged.
+- Deleting a face (staff, the resident, or leaving the hostel) unlinks it at once and deletes it from the device, or when the device
+  connects next (`dist/faces-to-remove`). Faces of the device's own managers are never deleted by the app; staff are told.
+- `GET /my/scan` gives the resident's newest scan and what it did. The app shows it after every scan, on any page (`ScanNotice`)
+  or in the open window. Repeated and refused scans are kept in the server's memory only. A scan also moves the live update
+  counter, so open screens reload.
+- `GET /gate/devices` gives the gate console its Face device card (`GateDevices.jsx`): each device's state and today's newest
+  four scans with name, photo, room and result. Needs the right to scan passes and to view attendance.
+- Attendance > Connect device (`backend/src/bridge.js`, `DeviceConnect.jsx`) starts and stops `bridge.exe`, changes
+  `DEVICE_IP`, and shows the state, recent scans and linked residents: `GET /api/device-bridge`, `POST .../connect`,
+  `POST .../disconnect`. It needs the right to approve attendance and access to a linked resident's facility. Only local
+  network addresses are accepted. Keys and the device password are never returned.
+- Nearby devices (`POST .../find`, run when the page opens and when the connection is lost) tries `DEVICE_PORT` on the 254 addresses around this computer, then asks each one that answers
+  through the SDK (`bridge.exe check <address>`), so another computer using the port is not taken for the device. If the
+  device has a communication password, it is sent to each computer that answers on that port.
+- It works only when the server runs on a Windows PC on the device's network and `dist/` is built; an online server answers
+  `available: false`. The program stops when the server stops. `dist/keep-connected` exists from Connect until
+  Disconnect, and a server that starts while it exists connects again (`resumeDevice`). Recent scans are kept in
+  memory, and `dist/bridge.log` keeps all lines. `BRIDGE_DIR` points to another folder (used by the tests).
+
+## Pickers that depend on another choice
+
+A picker can fit its list to another field of the form. The field says which one: `with: { resident: 'resident_id' }` sends the
+chosen resident with the request for options. The listed resource then declares `optionsFit` (leaves records out) or
+`optionsWhy` (keeps them, with the reason they cannot be picked). Used for beds: booking, check-in and transfer offer no bed in a
+boys hostel to a woman or in a girls hostel to a man. The rule is `wrongHostel` in `modules/setup.js`; `checkBed` still
+checks it when saving. Gender "other" and co-living or working hostels are not restricted.
+
+Fee plans follow the chosen bed in the same way: only active plans of its hostel and room type (the rule of `checkPlan`). With `first`,
+a picker waits for the other choice, says so, and is cleared when that choice changes.
+
 ## Setup and commands
 
 ```bash
