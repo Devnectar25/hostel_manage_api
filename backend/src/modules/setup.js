@@ -228,6 +228,54 @@ resource('rooms', {
 
 /** Whether a hostel (type column) is not for a resident (gender column): women in a boys hostel, men in a girls hostel. */
 export const wrongHostel = (type, gender) => `((${type}='boys' AND ${gender}='female') OR (${type}='girls' AND ${gender}='male'))`;
+/* ---------- building layout: blocks, floors and rooms in one go (the step after creating a facility) ---------- */
+/** Room numbers by floor: ground floor 101, 102…, floor 1 201…, with the block's prefix (A101) when a facility has several blocks. */
+export const roomNumber = (prefix, level, i) => `${prefix ?? ''}${(level + 1) * 100 + i}`;
+const text = (v, max) => (typeof v === 'string' && v.trim() && v.trim().length <= max ? v.trim() : null);
+const int = (v, min, max) => (Number.isInteger(v) && v >= min && v <= max ? v : null);
+/**
+ * Creates the blocks, floors and rooms (with beds) of a facility from a plan:
+ * { blocks: [{ name, prefix, floors: [{ name, level, rooms, type, ac, bath, beds }] }] }.
+ * Blocks and floors that already exist (same name) are reused. All or nothing: a room number already in use stops it.
+ */
+export function buildLayout(ctx, facilityId, plan) {
+  const blocks = Array.isArray(plan?.blocks) ? plan.blocks : [];
+  if (!blocks.length || blocks.length > 20) throw bad('Add between 1 and 20 blocks');
+  const numbers = new Set(db.all('SELECT number FROM rooms WHERE facility_id=?', facilityId).map((r) => r.number.toUpperCase()));
+  const clash = []; const work = []; let rooms = 0; let beds = 0;
+  for (const [bi, b] of blocks.entries()) {
+    const name = text(b.name, 50); if (!name) throw bad(`Block ${bi + 1}: enter a name of up to 50 characters`);
+    const prefix = b.prefix ? text(String(b.prefix).toUpperCase(), 6) : ''; if (prefix === null || (prefix && !/^[A-Z0-9-]+$/.test(prefix))) throw bad(`${name}: the room number prefix can use letters, numbers and hyphens`);
+    const floors = Array.isArray(b.floors) ? b.floors : []; if (!floors.length || floors.length > 60) throw bad(`${name}: add between 1 and 60 floors`);
+    const seen = new Set();
+    for (const fl of floors) {
+      const fname = text(fl.name, 50); const level = int(fl.level, 0, 59); const count = int(fl.rooms ?? 0, 0, 99);
+      if (!fname || level === null || count === null) throw bad(`${name}: check the floors (levels 0 to 59, up to 99 rooms a floor)`);
+      if (seen.has(level)) throw bad(`${name}: two floors have level ${level}`); seen.add(level);
+      if (count && !ROOM_TYPES.includes(fl.type)) throw bad(`${name}, ${fname}: choose a room type`);
+      const per = fl.beds == null ? bedsFor[fl.type] ?? 4 : int(fl.beds, 1, 60); if (count && per === null) throw bad(`${name}, ${fname}: beds per room must be 1 to 60`);
+      for (let i = 1; i <= count; i++) { const n = roomNumber(prefix, level, i); if (numbers.has(n.toUpperCase())) clash.push(n); numbers.add(n.toUpperCase()); }
+      rooms += count; beds += count * (per ?? 0);
+      work.push({ block: name, floor: fname, level, count, prefix, type: fl.type, ac: Boolean(fl.ac), bath: fl.bath === 'attached' ? 'attached' : 'common', per });
+    }
+  }
+  if (rooms > 1000) throw bad('Create up to 1000 rooms at a time');
+  if (clash.length) throw conflict(`These room numbers are already used: ${clash.slice(0, 8).join(', ')}${clash.length > 8 ? ` and ${clash.length - 8} more` : ''}. Change the prefix.`);
+  const blockIds = new Map(); let newBlocks = 0; let newFloors = 0;
+  for (const w of work) {
+    if (!blockIds.has(w.block)) {
+      let id = db.val('SELECT id FROM blocks WHERE facility_id=? AND lower(name)=lower(?)', facilityId, w.block);
+      if (!id) { id = insert(ctx, 'blocks', { facility_id: facilityId, name: w.block }).id; newBlocks++; }
+      blockIds.set(w.block, id);
+    }
+    const blockId = blockIds.get(w.block);
+    let floorId = db.val('SELECT id FROM floors WHERE block_id=? AND lower(name)=lower(?)', blockId, w.floor);
+    if (!floorId) { floorId = insert(ctx, 'floors', { facility_id: facilityId, block_id: blockId, name: w.floor, level: w.level }).id; newFloors++; }
+    for (let i = 1; i <= w.count; i++) makeRoom(ctx, { facility_id: facilityId, floor_id: floorId, number: roomNumber(w.prefix, w.level, i), type: w.type, ac: w.ac, bath: w.bath }, w.per);
+  }
+  return { blocks: newBlocks, floors: newFloors, rooms, beds, message: `Created ${rooms} rooms with ${beds} beds` };
+}
+
 resource('beds', {
   title: 'Bed', plural: 'Beds', module: 'facilities', label: "(SELECT number FROM rooms WHERE id=t.room_id)||'-'||t.code", sort: 't.room_id, t.code', importable: true, unique: ['room_id, code'], duplicate: 'This bed already exists in the room',
   optionsFit: { resident: `NOT EXISTS (SELECT 1 FROM residents p JOIN facilities fa ON fa.id=t.facility_id WHERE p.id=? AND p.vendor_id=t.vendor_id AND ${wrongHostel('fa.type', 'p.gender')})` },

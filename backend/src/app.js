@@ -14,9 +14,9 @@ import * as auth from './core/auth.js';
 import { SETTINGS, clearSettings, getSettings, saveSettings, settingsView } from './core/settings.js';
 import { CHANNELS, EVENTS, ruleFor } from './core/notify.js';
 import { readFile, saveFile } from './core/files.js';
-import { cell, importRows, importTemplate, letter, render, rs } from './core/documents.js';
-import { AppError, addDays, addMinutes, addMonths, at, bad, clock, fieldError, fmtDate, forbidden, notFound, nowIso, safeEqual, sha, today } from './core/util.js';
-import './modules/setup.js';
+import { cell, importRows, importTemplate, letter, render, rs, visitorPassPdf } from './core/documents.js';
+import { AppError, addDays, addMinutes, addMonths, at, bad, clock, conflict, fieldError, fmtDate, fmtDateTime, forbidden, notFound, nowIso, safeEqual, sha, timeOf, today } from './core/util.js';
+import { buildLayout, facilityStaff, ownerLogins, setFacilityStaff } from './modules/setup.js';
 import { advanceOf, balanceOf, confirmOrder, createOrder, receiptSign, residentInfo, statement } from './modules/billing.js';
 import { renameParents, requestRulesOtp, runRecurring, settlementPreview } from './modules/residents.js';
 import { distance, mark } from './modules/operations.js';
@@ -487,6 +487,11 @@ api.get('/gate/devices', staffOnly, (req, res) => {
   const people = new Map(db.all(`SELECT t.id, t.name, t.photo, (SELECT ro.number||'-'||b.code FROM beds b JOIN rooms ro ON ro.id=b.room_id WHERE b.id=t.bed_id) room FROM residents t WHERE ${s.sql} AND t.id ${IN}`, ...s.params, JSON.stringify([...new Set(rows.map((x) => x.resident_id).filter(Boolean))])).map((p) => [p.id, p]));
   res.json({ devices, scans: rows.filter((x) => x.user || people.has(x.resident_id)).slice(0, LIMIT).map((x) => { const p = people.get(x.resident_id); return { id: `${x.resident_id ?? `u${x.user}`}-${x.at}`, user: x.user ?? null, name: p?.name ?? null, photo: p?.photo ?? null, room: p?.room ?? null, result: x.result, tone: x.tone, at: x.at }; }) });
 });
+/** What the gate allows right now, per facility in view: gate hours, visiting hours and breaks. The app hides what is closed. */
+api.get('/gate/now', staffOnly, (req, res) => res.json(Object.fromEntries(req.ctx.active.map((id) => {
+  const v = getSettings(req.ctx.vendorId, id, 'visitors'); const t = timeOf(clock.now()); const gate = gateHours(req.ctx.vendorId, id);
+  return [id, { gate, visiting: { from: v.from, to: v.to, open: !gate.shut && t >= v.from && t <= v.to }, breaks: breakWindow(req.ctx.vendorId, id) }];
+}))));
 api.post('/gate/scan', staffOnly, (req, res) => { const c = req.ctx; if (!can(c, 'visitors', 'edit') && !can(c, 'leave', 'edit')) throw forbidden(); const s = scan(c, req.body.code); if (s.kind === 'resident') { need(c, 'attendance', 'edit'); return res.json(s); } const d = resources[s.kind]; return res.json({ ...s, title: d.title, record: engine.read(c, d, s.id) }); });
 api.post('/gate/log', staffOnly, (req, res) => { need(req.ctx, 'attendance', 'edit'); res.json(tx(() => logResident(req.ctx, Number(req.body.resident_id), req.body.direction))); });
 /** Replays entries saved while the gate app was offline. Each entry runs once, at the time it was recorded (NFR-07). */

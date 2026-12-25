@@ -527,6 +527,7 @@ test('mobile boxes keep at most 10 digits and drop +91 or a leading 0', () => {
 });
 
 test('breaks: a resident steps out with a printed pass and is back by scanning it or their ID', async () => {
+  db.run('DELETE FROM rate_limits'); // the tests before this one sign in as the same guard
   const gate = await byOtp(DEMO.gate); const rid = S.first[2]; const f = { facility: S.boys };
   const b = await gate.post('/r/breaks', { resident_id: rid, reason: 'Pharmacy', minutes: 20 }, f); assert.equal(b.status, 'out'); assert.match(b.pass_code, /^BR-[A-Z0-9]{10}$/);
   assert.equal(db.val("SELECT direction FROM gate_logs WHERE resident_id=? ORDER BY id DESC LIMIT 1", rid), 'out');
