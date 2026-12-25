@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-13.
+Last updated 2026-12-24.
 
 ## Done
 
@@ -16,6 +16,34 @@ Last updated 2026-12-13.
   - Staff Face ID page: registration status, register, update, delete, history, failed checks.
   - Residents see their status and can delete their face data.
   - Encrypted templates, no photos stored, access control, rate limits, lockout with a warden alert, retention.
+
+- **Attendance device (Team Office Z-903), 2026-12-23**:
+  - Bridge from the device to roll calls, tried with real scans for one resident in each hostel.
+  - Check in and out at the device, from the app's buttons or by scanning only. Tested with simulated scans in a browser;
+    check-out later confirmed with the real device.
+  - 2026-12-24: Attendance > Connect device page. Tested in a browser with a stand-in for the device program, and the real
+    program was started, stopped and left without its server against an address where nothing answers. Still to try:
+    a full day of use. The search for nearby devices found the real device at its new address, and connecting from the page worked.
+    Real scans for one resident: checked out, then marked present in a roll call. The device's Wi-Fi dropped once.
+  - The device connects again by itself after a server restart, unless Disconnect was pressed.
+  - Residents see the result of each scan: check-in done, check-out done, attendance done, already scanned, or why it was not
+    saved. Tested in a browser with simulated scans.
+  - The gate console shows the face devices and the latest scans. Tested in a browser with simulated scans.
+  - The check-in window shows the hostel's device and whether it is ready. Tested in a browser with demo data.
+  - The face engine now starts on Windows. A lost database connection no longer stops the local server.
+  - Residents are registered at the device from Attendance > Face ID, and linked automatically. Cameras are no longer used in hostels
+    with a face device. The real device opened and closed its face screen on request with its users unchanged; the rest is
+    covered by app tests and a browser check with a stand-in. One real person was then registered, in 12 seconds.
+  - The resident's name is saved on the device after registering, or with Save name on device. Tested with the stand-in only.
+    Still to try on the real device: saving a name, and deleting a face.
+  - The device's own IN/OUT label is not used: every log read so far had the same one.
+- 2026-12-24: Booking, check-in and transfer list only beds in hostels meant for the resident's gender. If the bed is chosen
+  first, residents it does not suit show the reason and cannot be picked. Covered by the app tests and tried in a browser.
+- 2026-12-24: Convert to resident uses the gender saved on the enquiry and asks only when it is blank. Tried in a browser.
+- 2026-12-24: Booking, check-in and transfer list only the fee plans that fit the chosen bed; changing the bed clears the plan.
+  Covered by the app tests, and booking tried in a browser.
+- 2026-12-24: A full mobile number box ignores more digits instead of dropping a leading 0 or 91; pasting +91 or 0 numbers still works.
+  Covered by the app tests and tried in a browser on the sign-in page.
 
 ## Tests run (and their results)
 

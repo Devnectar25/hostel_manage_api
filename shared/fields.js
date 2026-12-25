@@ -11,8 +11,8 @@ f.refs = (label, ref, opts = {}) => ({ type: 'refs', label, ref, ...opts });
 
 export const JSON_TYPES = new Set(['files', 'items', 'audience', 'json', 'tags', 'multi', 'refs']);
 export const PHONE_RE = /^[6-9]\d{9}$/;
-/** What a mobile box keeps while someone types or pastes: digits only, at most 10, without a leading +91 or 0. */
-export const phoneInput = (raw) => { let d = String(raw ?? '').replace(/\D/g, ''); if (d.length > 10 && d.startsWith('91') && /^\+?\s*91/.test(String(raw).trim())) d = d.slice(2); else if (d.length === 11 && d.startsWith('0')) d = d.slice(1); return d.slice(0, 10); };
+/** What a mobile box keeps while someone types or pastes: digits only, at most 10, without a leading +91 or 0. One more digit typed into a full box (`before`) changes nothing. */
+export const phoneInput = (raw, before) => { let d = String(raw ?? '').replace(/\D/g, ''); const full = String(before ?? ''); if (full.length === 10 && d.length === 11 && [...d].some((_, i) => d.slice(0, i) + d.slice(i + 1) === full)) return full; if (d.length > 10 && d.startsWith('91') && /^\+?\s*91/.test(String(raw).trim())) d = d.slice(2); else if (d.length === 11 && d.startsWith('0')) d = d.slice(1); return d.slice(0, 10); };
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;

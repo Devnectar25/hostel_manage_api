@@ -12,6 +12,7 @@ import { rateLimit } from '../core/auth.js';
 import { AppError, bad, clock, fieldError, forbidden, notFound, nowIso } from '../core/util.js';
 import { residentInfo, tellStaff } from '../modules/billing.js';
 import { waitUntil } from '@vercel/functions';
+import { faceDevice, forgetFace, linkedFaces } from '../bridge.js';
 import { analyse, warmUp } from './engine.js';
 import { checkRegistration, checkVerification, newSteps } from './decide.js';
 import * as store from './store.js';
@@ -38,6 +39,8 @@ function staffResident(req, id, action) {
   return r;
 }
 const settingsFor = (r) => getSettings(r.vendor_id, r.facility_id, 'attendance');
+/** What to add to a message after a resident's face was removed. */
+const onDevice = { removed: ' and removed from the face device', later: '. It is removed from the face device when that connects next', manager: '. It is still on the face device because they are one of its managers: delete it in the device’s own menu' };
 const failures = (residentId) => db.val('SELECT COUNT(*) FROM rate_limits WHERE key=? AND at>?', `face-fail:${residentId}`, clock.now().getTime() - FAIL_WINDOW);
 
 /* ---------- staff: registration and management ---------- */
@@ -45,8 +48,10 @@ const failures = (residentId) => db.val('SELECT COUNT(*) FROM rate_limits WHERE 
 async function register(req, res, mode) {
   const b = req.body; const r = staffResident(req, b.resident_id, 'approve');
   if (!['active', 'notice', 'booked'].includes(r.status)) throw bad('Only current or booked residents can be registered');
+  if (faceDevice(r.facility_id)) throw bad('Register this resident at the hostel’s face device, not with a camera');
   if (b.consent !== true) throw fieldError('consent', 'Confirm that the resident agreed to face check-in');
-  const existing = store.profileOf(r.id);
+  const atDevice = (p) => p?.status === 'device'; // registered at a device the hostel no longer has: there are no samples yet
+  const existing = atDevice(store.profileOf(r.id)) ? null : store.profileOf(r.id);
   if (mode === 'new' && existing) throw new AppError(409, 'A face is already registered for this resident. Use re-register to change it.');
   if (mode !== 'new') {
     if (!existing) throw notFound('No face is registered for this resident yet');
@@ -68,7 +73,8 @@ async function register(req, res, mode) {
   tx(() => {
     let p = store.profileOf(r.id);
     if (mode === 'new') {
-      if (p) throw new AppError(409, 'A face is already registered for this resident.'); // a parallel request won
+      if (atDevice(p)) store.deleteProfile(r.id);
+      else if (p) throw new AppError(409, 'A face is already registered for this resident.'); // a parallel request won
       const id = db.insert('face_profiles', { vendor_id: r.vendor_id, facility_id: r.facility_id, resident_id: r.id, status: 'registered', consent_at: nowIso(), consent_by: req.ctx.user.id, registered_at: nowIso(), registered_by: req.ctx.user.id, updated_at: nowIso() });
       p = { id };
     } else {
@@ -87,10 +93,10 @@ router.post('/reregister', (req, res, next) => register(req, res, 'update').catc
 
 /** Registration status and history for one resident. Templates are never sent. */
 router.get('/profile/:residentId', (req, res) => {
-  const r = staffResident(req, req.params.residentId, 'view'); const p = store.profileOf(r.id);
+  const r = staffResident(req, req.params.residentId, 'view'); const p = store.profileOf(r.id); const device = linkedFaces().get(r.id) ?? null;
   res.json({
     resident: { id: r.id, name: r.name, status: r.status },
-    registered: Boolean(p),
+    registered: Boolean(p), device,
     profile: p ? { status: p.status, consent_at: p.consent_at, registered_at: p.registered_at, updated_at: p.updated_at, registered_by: db.val('SELECT name FROM users WHERE id=?', p.registered_by) } : null,
     samples: p ? db.all('SELECT id, kind, status, created_at, retired_at FROM face_samples WHERE profile_id=? ORDER BY id DESC', p.id) : [],
     history: db.all('SELECT id, action, status, reason, similarity, liveness, antispoof, user_name, at FROM face_logs WHERE resident_id=? ORDER BY id DESC LIMIT 50', r.id),
@@ -102,12 +108,13 @@ router.get('/profile/:residentId', (req, res) => {
 router.delete('/profile/:residentId', (req, res) => {
   const r = staffResident(req, req.params.residentId, 'approve');
   const reason = String(req.body?.reason ?? req.query.reason ?? '').trim(); if (reason.length < 5) throw fieldError('reason', 'Give a reason of at least 5 characters');
+  const device = linkedFaces().has(r.id);
   tx(() => {
-    if (!store.deleteProfile(r.id)) throw notFound('No face is registered for this resident');
+    if (!store.deleteProfile(r.id) && !device) throw notFound('No face is registered for this resident');
     store.log(req.ctx, { facility_id: r.facility_id, resident_id: r.id, action: 'delete', status: 'deleted', reason });
     audit(req.ctx, 'face delete', 'residents', r.id, null, { reason }, r.facility_id);
   });
-  res.json({ ok: true, message: `Face data deleted for ${r.name}` });
+  res.json({ ok: true, message: `Face data deleted for ${r.name}${onDevice[forgetFace(r.id)] ?? ''}` });
 });
 
 /** Residents with their face status, for the management screen. */
@@ -120,8 +127,12 @@ router.get('/residents', (req, res) => {
       (SELECT COUNT(*) FROM face_logs l WHERE l.resident_id=t.id AND l.action='verify' AND l.status='rejected' AND l.at>?) failed_7d
     FROM residents t LEFT JOIN face_profiles p ON p.resident_id=t.id
     WHERE ${s.sql} AND t.status IN ('active','notice','booked') AND (?='' OR t.name LIKE ? OR t.phone LIKE ?)
-    ORDER BY (p.id IS NULL) DESC, room NULLS LAST, t.name LIMIT 1000`, since, ...s.params, q, `%${q}%`, `%${q}%`);
-  res.json({ rows, total: rows.length, registered: rows.filter((r) => r.registered_at).length });
+    ORDER BY room NULLS LAST, t.name LIMIT 1000`, since, ...s.params, q, `%${q}%`, `%${q}%`);
+  // At a hostel with a face device only a face on that device counts. Elsewhere it is the one taken with a camera.
+  const device = linkedFaces(); const at = new Map([...new Set(rows.map((r) => r.facility_id))].map((id) => [id, Boolean(faceDevice(id))]));
+  for (const r of rows) { r.at_device = at.get(r.facility_id); r.device_user = device.get(r.id)?.user ?? null; r.registered = r.at_device ? Boolean(device.get(r.id)?.face) : Boolean(r.registered_at); }
+  rows.sort((a, b) => a.registered - b.registered); // people still to register first
+  res.json({ rows, total: rows.length, registered: rows.filter((r) => r.registered).length });
 });
 
 /** Recent checks, newest first, for following up failures. */
@@ -138,24 +149,25 @@ router.get('/logs', (req, res) => {
 const me = (req) => { if (req.ctx.portal !== 'resident') throw forbidden(); return residentInfo(req.ctx.user.resident_id); };
 
 router.get('/me', (req, res) => {
-  const r = me(req); const p = store.profileOf(r.id); const s = settingsFor(r);
-  res.json({ enabled: Boolean(s.face_check), registered: Boolean(p), registered_at: p?.registered_at ?? null, consent_at: p?.consent_at ?? null, locked: failures(r.id) >= s.face_lock_after });
+  const r = me(req); const p = store.profileOf(r.id); const s = settingsFor(r); const at_device = Boolean(faceDevice(r.facility_id));
+  res.json({ at_device, on_device: linkedFaces().has(r.id), enabled: Boolean(s.face_check), registered: Boolean(p), registered_at: p?.registered_at ?? null, consent_at: p?.consent_at ?? null, locked: failures(r.id) >= s.face_lock_after });
 });
 /** The resident withdraws consent: their face data is deleted at once and the warden is told. */
 router.delete('/me', (req, res) => {
-  const r = me(req);
+  const r = me(req); const device = linkedFaces().has(r.id);
   tx(() => {
-    if (!store.deleteProfile(r.id)) throw notFound('No face is registered for you');
+    if (!store.deleteProfile(r.id) && !device) throw notFound('No face is registered for you');
     store.log(req.ctx, { facility_id: r.facility_id, resident_id: r.id, action: 'delete', status: 'deleted', reason: 'Deleted by the resident' });
     audit(req.ctx, 'face delete', 'residents', r.id, null, { reason: 'Deleted by the resident' }, r.facility_id);
   });
-  res.json({ ok: true, message: 'Your face data was deleted. Ask the warden to mark your attendance.' });
+  res.json({ ok: true, message: `Your face data was deleted${onDevice[forgetFace(r.id)] ?? ''}. Ask the warden to mark your attendance.` });
 });
 
 /** Starts one check: a straight-on picture the resident must send within two minutes. Single use. */
 router.post('/challenge', (req, res) => {
   const r = me(req); const s = settingsFor(r);
   if (!s.face_check) throw bad('Face check-in is not turned on for your hostel');
+  if (faceDevice(r.facility_id)) throw bad('Scan your face at the hostel’s face device');
   if (!store.profileOf(r.id)) throw bad('No face is registered for you yet. Ask the warden to register it.');
   if (failures(r.id) >= s.face_lock_after) throw new AppError(429, 'Too many failed face checks. Try again in 15 minutes, or ask the warden to mark you.');
   rateLimit(`face-challenge:${req.ctx.user.id}`, 12, 10);

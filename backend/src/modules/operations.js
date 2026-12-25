@@ -265,7 +265,7 @@ export const gateLog = (ctx, residentId, direction, method) => insert(ctx, 'gate
 resource('devices', {
   title: 'Attendance device', plural: 'Attendance devices', module: 'attendance', label: 't.name',
   fields: {
-    name: f.text('Device name', { required: true, list: true }), kind: f.select('Type', ['fingerprint', 'face', 'card'], { required: true, list: true }), purpose: f.select('Used for', [{ value: 'gate', label: 'Gate entry' }, { value: 'attendance', label: 'Attendance' }], { default: 'attendance', list: true }),
+    name: f.text('Device name', { required: true, list: true }), kind: f.select('Type', ['fingerprint', 'face', 'card'], { required: true, list: true }), purpose: f.select('Used for', [{ value: 'gate', label: 'Gate entry' }, { value: 'attendance', label: 'Attendance' }, { value: 'both', label: 'Attendance and gate entry' }], { default: 'attendance', list: true }),
     status: f.select('Status', ['active', 'inactive'], { default: 'active', list: true }), api_key: f.text('', { form: false, secret: true }), last_seen: f.datetime('Last used', { form: false, list: true }),
   },
   actions: { new_key: { label: 'Create API key', confirm: true, perm: 'approve', run(ctx, r) { const key = `dev_${randomCode(32)}`; db.update('devices', r.id, { api_key: sha(key) }); activity(ctx, 'devices', r.id, 'API key created'); return { message: 'Copy this key now. It is not shown again.', secret: key }; } } },

@@ -14,9 +14,9 @@ import * as auth from './core/auth.js';
 import { SETTINGS, clearSettings, getSettings, saveSettings, settingsView } from './core/settings.js';
 import { CHANNELS, EVENTS, ruleFor } from './core/notify.js';
 import { readFile, saveFile } from './core/files.js';
-import { cell, importRows, importTemplate, letter, render, rs, visitorPassPdf } from './core/documents.js';
-import { AppError, addDays, addMonths, bad, clock, conflict, fieldError, fmtDate, fmtDateTime, forbidden, notFound, nowIso, safeEqual, sha, timeOf, today } from './core/util.js';
-import { buildLayout, facilityStaff, ownerLogins, setFacilityStaff } from './modules/setup.js';
+import { cell, importRows, importTemplate, letter, render, rs } from './core/documents.js';
+import { AppError, addDays, addMinutes, addMonths, at, bad, clock, fieldError, fmtDate, forbidden, notFound, nowIso, safeEqual, sha, today } from './core/util.js';
+import './modules/setup.js';
 import { advanceOf, balanceOf, confirmOrder, createOrder, receiptSign, residentInfo, statement } from './modules/billing.js';
 import { renameParents, requestRulesOtp, runRecurring, settlementPreview } from './modules/residents.js';
 import { distance, mark } from './modules/operations.js';
@@ -29,6 +29,7 @@ import * as reports from './modules/reports.js';
 import { waitUntil } from '@vercel/functions';
 import { tick, tickSoon } from './jobs.js';
 import { router as faceRoutes, useVerification } from './face/routes.js';
+import { deviceState, faceDevice, router as bridgeRoutes, unlinkedScans } from './bridge.js';
 import { profileOf as faceProfileOf } from './face/store.js';
 
 syncSchema(SYSTEM_SQL + EXTRA_SQL);
@@ -202,6 +203,7 @@ api.use((req, res, next) => {
 });
 const staffOnly = (req, res, next) => next(req.ctx.portal === 'staff' ? undefined : forbidden());
 api.use('/face', faceRoutes);
+api.use('/device-bridge', staffOnly, bridgeRoutes);
 const clientOnly = (req, res, next) => next(isClient(req.ctx) ? undefined : forbidden());
 const resource = (req) => engine.getResource(req.params.resource);
 
@@ -428,7 +430,7 @@ api.post('/gate/self', clientOnly, (req, res) => {
 });
 api.post('/attendance/check-in', clientOnly, (req, res) => {
   if (req.ctx.portal !== 'resident') throw forbidden(); const r = residentInfo(req.ctx.user.resident_id); const s = getSettings(req.ctx.vendorId, r.facility_id, 'attendance'); if (!s.modes.includes('app')) throw bad('App check-in is turned off for your hostel');
-  if (!['active', 'notice'].includes(r.status)) throw bad('Only checked-in residents can do this'); const call = db.get("SELECT * FROM roll_calls WHERE facility_id=? AND status='open' ORDER BY id DESC LIMIT 1", r.facility_id); if (!call) throw bad('No roll call is open right now'); const m = nearHostel(r, s, req.body, 'check in');
+  if (!['active', 'notice'].includes(r.status)) throw bad('Only checked-in residents can do this'); const call = db.get("SELECT * FROM roll_calls WHERE facility_id=? AND status='open' ORDER BY id DESC LIMIT 1", r.facility_id); if (!call) throw bad('No roll call is open right now'); if ((s.face_check || s.selfie) && faceDevice(r.facility_id)) throw bad('Scan your face at the hostel’s face device to be marked present'); const m = nearHostel(r, s, req.body, 'check in');
   // With face check on, the server must have verified the resident's face moments ago; that replaces the selfie.
   if (s.face_check) { const status = tx(() => { useVerification(req.ctx, r.id, req.body.verification_id, call.id); return mark(req.ctx, call, r.id, 'present', 'face', { distance: m }); }); return res.json({ message: `Face verified. You are marked ${status}`, status }); }
   if (s.selfie && !db.get('SELECT 1 x FROM files WHERE id=? AND uploaded_by=?', String(req.body.selfie ?? ''), req.ctx.user.id)) throw bad('Take a selfie to check in'); const status = tx(() => mark(req.ctx, call, r.id, 'present', 'app', { selfie: req.body.selfie ?? null, distance: m })); res.json({ message: `You are marked ${status}`, status });
@@ -445,18 +447,46 @@ api.get('/attendance/month/export', staffOnly, async (req, res) => {
   const rows = g.rows.map((r) => ({ name: r.name, room: r.room ?? '', ...Object.fromEntries(days.map((n) => [`d${n}`, L[r.days[n]] ?? ''])), ...Object.fromEntries(Object.keys(L).map((k) => [k, Object.values(r.days).filter((x) => x === k).length])) }));
   audit(req.ctx, 'export', 'attendance month', null, null, { month: g.month, rows: rows.length }); download(res, `attendance-${g.month}`, await render(String(req.query.format ?? 'xlsx'), `Attendance ${g.month}`, 'P present, L late, A absent, V on leave', cols, rows));
 });
+/**
+ * One device for roll calls and the gate. While a roll call is open, a resident's first scan marks them present, and checks them in
+ * if they were out. Any other scan checks them out, or back in. A second scan within a minute changes nothing. `scan` identifies the
+ * scan, so one that is sent twice counts once.
+ */
+/** Newest scan per resident that changed nothing, so the resident can be told why. */
+const unsaved = new Map();
+function deviceVisit(ctx, d, residentId, scanId) {
+  const key = scanId ? `device:${d.id}:${residentId}:${String(scanId).slice(0, 60)}` : null; const prev = key && db.val('SELECT result FROM synced WHERE client_id=?', key); if (prev) return JSON.parse(prev);
+  const done = (status) => { if (key) db.insert('synced', { client_id: key, result: { status }, at: nowIso() }); return { status }; };
+  const { inside, since } = gateState(residentId); const marked = db.val("SELECT MAX(marked_at) FROM attendance WHERE resident_id=? AND mode='device'", residentId); const recent = addMinutes(nowIso(), -1); if ((since ?? '') > recent || (marked ?? '') > recent) { unsaved.set(residentId, { result: 'already recorded', at: nowIso() }); return done('already recorded'); }
+  const call = getSettings(ctx.vendorId, d.facility_id, 'attendance').modes.includes('device') && db.get("SELECT * FROM roll_calls WHERE facility_id=? AND status='open' ORDER BY id DESC LIMIT 1", d.facility_id);
+  if (call && !db.get("SELECT 1 x FROM attendance WHERE roll_call_id=? AND resident_id=? AND status IN ('present','late')", call.id, residentId)) { if (!inside) logResident(ctx, residentId, 'in', 'device'); return done(mark(ctx, call, residentId, 'present', 'device')); }
+  logResident(ctx, residentId, inside ? 'out' : 'in', 'device'); return done(inside ? 'checked out' : 'checked in');
+}
 function devicePunch(req) {
   const key = String(req.get('x-api-key') ?? ''); auth.rateLimit(`device:${req.ip}`, 600, 1); const d = key && db.get("SELECT * FROM devices WHERE api_key=? AND status='active'", sha(key)); if (!d) throw new AppError(401, 'Unknown device'); const r = db.get("SELECT id FROM residents WHERE facility_id=? AND status IN ('active','notice') AND (id=? OR phone=?)", d.facility_id, Number(req.body?.resident_id) || 0, String(req.body?.phone ?? '')); if (!r) throw notFound('Resident not found');
   const ctx = { system: true, portal: 'staff', owner: true, user: { id: null, name: `Device: ${d.name}` }, vendorId: d.vendor_id, facilityIds: [d.facility_id], active: [d.facility_id], perms: {}, level: 0, limit: null };
-  return tx(() => { db.update('devices', d.id, { last_seen: nowIso() }); if (d.purpose === 'gate') return logResident(ctx, r.id, req.body.direction, 'device'); modeOn(ctx, d.facility_id, 'device', 'Device attendance is turned off'); const call = db.get("SELECT * FROM roll_calls WHERE facility_id=? AND status='open' ORDER BY id DESC LIMIT 1", d.facility_id); if (!call) throw bad('No roll call is open'); return { status: mark(ctx, call, r.id, 'present', 'device') }; });
+  const save = () => tx(() => { db.update('devices', d.id, { last_seen: nowIso() }); if (d.purpose === 'both') return deviceVisit(ctx, d, r.id, req.body.scan); if (d.purpose === 'gate') return logResident(ctx, r.id, req.body.direction, 'device'); modeOn(ctx, d.facility_id, 'device', 'Device attendance is turned off'); const call = db.get("SELECT * FROM roll_calls WHERE facility_id=? AND status='open' ORDER BY id DESC LIMIT 1", d.facility_id); if (!call) throw bad('No roll call is open'); return { status: mark(ctx, call, r.id, 'present', 'device') }; });
+  let out; try { out = save(); } catch (e) { if (e instanceof AppError) unsaved.set(r.id, { result: 'error', message: e.message, at: nowIso() }); throw e; }
+  // Open screens reload within seconds, as they do for every other saved change.
+  try { bumpLive(d.vendor_id); } catch (e) { console.error('Live update counter', e.message); } return out;
 }
 
 /* ---------- gate console ---------- */
-/** What the gate allows right now, per facility in view: gate hours, visiting hours and breaks. The app hides what is closed. */
-api.get('/gate/now', staffOnly, (req, res) => res.json(Object.fromEntries(req.ctx.active.map((id) => {
-  const v = getSettings(req.ctx.vendorId, id, 'visitors'); const t = timeOf(clock.now()); const gate = gateHours(req.ctx.vendorId, id);
-  return [id, { gate, visiting: { from: v.from, to: v.to, open: !gate.shut && t >= v.from && t <= v.to }, breaks: breakWindow(req.ctx.vendorId, id) }];
-}))));
+/** The gate's face devices and today's newest scans at them, with who it was. */
+api.get('/gate/devices', staffOnly, (req, res) => {
+  const c = req.ctx; if (!can(c, 'visitors', 'edit') && !can(c, 'leave', 'edit')) throw forbidden(); need(c, 'attendance');
+  const devices = db.all(`SELECT d.id, d.name, d.api_key, f.name facility FROM devices d JOIN facilities f ON f.id=d.facility_id WHERE d.vendor_id=? AND d.facility_id ${IN} AND d.status='active' AND d.purpose IN ('gate','both') AND d.api_key IS NOT NULL ORDER BY d.id`, c.vendorId, JSON.stringify(c.active)).map((d) => ({ id: d.id, name: d.name, facility: d.facility, state: deviceState(d) }));
+  if (!devices.length) return res.json({ devices, scans: [] });
+  const s = engine.scopeWhere(resources.residents, c, { active: true }); const from = at(today(), '00:00').toISOString(); const LIMIT = 4;
+  const saved = (table, when, what, mode) => db.all(`SELECT x.resident_id, x.${when} at, x.${what} said FROM ${table} x JOIN residents t ON t.id=x.resident_id WHERE ${s.sql} AND x.${mode}='device' AND x.${when}>=? ORDER BY x.${when} DESC LIMIT ${LIMIT * 2}`, ...s.params, from);
+  const moves = saved('gate_logs', 'at', 'direction', 'method'); const marks = saved('attendance', 'marked_at', 'status', 'mode'); const near = (a, b) => a.resident_id === b.resident_id && Math.abs(new Date(a.at) - new Date(b.at)) < 3000; const word = (m) => `Checked ${m.said}`;
+  // One scan can both mark a roll call and check the person in.
+  const rows = [...marks.map((m) => ({ ...m, result: `Marked ${m.said}${moves.some((g) => near(g, m)) ? ', checked in' : ''}`, tone: 'good' })), ...moves.filter((g) => !marks.some((m) => near(g, m))).map((g) => ({ ...g, result: word(g), tone: 'good' })),
+    ...[...unsaved].map(([id, u]) => ({ resident_id: id, at: u.at, result: u.result === 'error' ? `Not saved: ${u.message}` : 'Already scanned a moment ago', tone: u.result === 'error' ? 'bad' : 'warn' })),
+    ...(devices.some((d) => d.state !== 'unknown') ? unlinkedScans().map((u) => ({ ...u, result: 'Not linked to a resident', tone: 'plain' })) : [])].filter((x) => x.at >= from).sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  const people = new Map(db.all(`SELECT t.id, t.name, t.photo, (SELECT ro.number||'-'||b.code FROM beds b JOIN rooms ro ON ro.id=b.room_id WHERE b.id=t.bed_id) room FROM residents t WHERE ${s.sql} AND t.id ${IN}`, ...s.params, JSON.stringify([...new Set(rows.map((x) => x.resident_id).filter(Boolean))])).map((p) => [p.id, p]));
+  res.json({ devices, scans: rows.filter((x) => x.user || people.has(x.resident_id)).slice(0, LIMIT).map((x) => { const p = people.get(x.resident_id); return { id: `${x.resident_id ?? `u${x.user}`}-${x.at}`, user: x.user ?? null, name: p?.name ?? null, photo: p?.photo ?? null, room: p?.room ?? null, result: x.result, tone: x.tone, at: x.at }; }) });
+});
 api.post('/gate/scan', staffOnly, (req, res) => { const c = req.ctx; if (!can(c, 'visitors', 'edit') && !can(c, 'leave', 'edit')) throw forbidden(); const s = scan(c, req.body.code); if (s.kind === 'resident') { need(c, 'attendance', 'edit'); return res.json(s); } const d = resources[s.kind]; return res.json({ ...s, title: d.title, record: engine.read(c, d, s.id) }); });
 api.post('/gate/log', staffOnly, (req, res) => { need(req.ctx, 'attendance', 'edit'); res.json(tx(() => logResident(req.ctx, Number(req.body.resident_id), req.body.direction))); });
 /** Replays entries saved while the gate app was offline. Each entry runs once, at the time it was recorded (NFR-07). */
@@ -492,9 +522,17 @@ api.get('/changes', (req, res) => {
 
 /* ---------- resident and parent portal ---------- */
 const own = (req) => { const id = Number(req.query.resident_id ?? req.body?.resident_id) || req.ctx.residentIds[0]; if (!req.ctx.residentIds.includes(id)) throw forbidden(); return residentInfo(id); };
+const gateDevices = (r) => db.all("SELECT id, name, api_key FROM devices WHERE facility_id=? AND status='active' AND purpose IN ('gate','both') AND api_key IS NOT NULL ORDER BY id", r.facility_id).map((d) => ({ id: d.id, name: d.name, state: deviceState(d, r.id) }));
+/** The resident's newest scan at a device. Scans that saved nothing (repeated or refused) are known only to the server that received them. */
+function lastScan(id) {
+  const g = db.get("SELECT direction, at FROM gate_logs WHERE resident_id=? AND method='device' ORDER BY id DESC LIMIT 1", id); const a = db.get("SELECT a.status result, a.marked_at at, c.name call FROM attendance a JOIN roll_calls c ON c.id=a.roll_call_id WHERE a.resident_id=? AND a.mode='device' ORDER BY a.marked_at DESC LIMIT 1", id);
+  const s = [unsaved.get(id), a, g && { result: `checked ${g.direction}`, at: g.at }].filter(Boolean).sort((x, y) => (x.at < y.at ? 1 : x.at > y.at ? -1 : 0))[0]; return s ? { ...s, age: Math.round((clock.now() - new Date(s.at)) / 1000) } : null;
+}
+// Small, because the app asks for it every few seconds while a resident stands at the device.
+api.get('/my/scan', clientOnly, (req, res) => { const r = own(req); res.json({ inside: gateState(r.id).inside, devices: gateDevices(r), scan: lastScan(r.id) }); });
 api.get('/my/home', clientOnly, (req, res) => {
   const r = own(req); const stay = db.get("SELECT id, start_date, expected_exit, agreement_at, notice_date FROM allotments WHERE resident_id=? AND status='active'", r.id); const next = db.get("SELECT date, due_date, number FROM invoices WHERE resident_id=? AND status IN ('unpaid','partial') ORDER BY due_date LIMIT 1", r.id); const call = db.get("SELECT c.id, c.name, a.status FROM roll_calls c LEFT JOIN attendance a ON a.roll_call_id=c.id AND a.resident_id=? WHERE c.facility_id=? AND c.status='open' ORDER BY c.id DESC LIMIT 1", r.id, r.facility_id); const s = getSettings(req.ctx.vendorId, r.facility_id, 'attendance');
-  res.json({ resident: r, facility: db.get('SELECT id, name, contact_phone, address, city FROM facilities WHERE id=?', r.facility_id), balance: balanceOf(r.id), advance: advanceOf(r.id), next_due: next ?? null, stay: stay ?? null, roll_call: call ?? null, checkin: { app: s.modes.includes('app'), selfie: s.selfie, face: Boolean(s.face_check), face_registered: Boolean(faceProfileOf(r.id)) }, gate: ['active', 'notice'].includes(r.status) ? gateState(r.id) : null, qr: req.ctx.portal === 'resident' ? residentQr(r.id) : null, rules: getSettings(req.ctx.vendorId, r.facility_id, 'general').rules_text, surveys: req.ctx.portal === 'resident' ? mySurveys(req.ctx).length : 0, menu: menuFor(req.ctx.vendorId, r.facility_id, today()),
+  res.json({ resident: r, facility: db.get('SELECT id, name, contact_phone, address, city FROM facilities WHERE id=?', r.facility_id), balance: balanceOf(r.id), advance: advanceOf(r.id), next_due: next ?? null, stay: stay ?? null, roll_call: call ?? null, checkin: { app: s.modes.includes('app'), selfie: s.selfie, face: Boolean(s.face_check), face_registered: Boolean(faceProfileOf(r.id)), devices: gateDevices(r) }, gate: ['active', 'notice'].includes(r.status) ? gateState(r.id) : null, qr: req.ctx.portal === 'resident' ? residentQr(r.id) : null, rules: getSettings(req.ctx.vendorId, r.facility_id, 'general').rules_text, surveys: req.ctx.portal === 'resident' ? mySurveys(req.ctx).length : 0, menu: menuFor(req.ctx.vendorId, r.facility_id, today()),
     counts: { parcels: db.val("SELECT COUNT(*) FROM parcels WHERE resident_id=? AND status='waiting'", r.id), visitors: db.val("SELECT COUNT(*) FROM visitors WHERE resident_id=? AND status='waiting'", r.id), complaints: db.val("SELECT COUNT(*) FROM complaints WHERE resident_id=? AND status NOT IN ('closed','merged')", r.id), leaves: db.val("SELECT COUNT(*) FROM leaves WHERE resident_id=? AND status='pending_parent'", r.id), notices: db.val('SELECT COUNT(*) FROM notice_receipts WHERE user_id=? AND read_at IS NULL', req.ctx.user.id) } });
 });
 api.post('/my/rules-otp', clientOnly, (req, res) => { auth.rateLimit(`rules:${req.ctx.user.id}`, 5, 15); const code = tx(() => requestRulesOtp(req.ctx, Number(req.body.stay_id))); res.json({ ok: true, ...(config.showOtp ? { dev_code: code } : {}) }); });

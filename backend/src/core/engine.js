@@ -162,12 +162,18 @@ function pickable(ctx) {
   }
   return out;
 }
-/** Labels for dropdowns, limited to the caller's scope. `ids` returns specific records regardless of the active facility. */
+/**
+ * Labels for dropdowns, limited to the caller's scope. `ids` returns specific records regardless of the active facility.
+ * A resource can fit its list to another choice in the form, given as an id in the query: `optionsFit` leaves records out,
+ * `optionsWhy` keeps them with the reason they cannot be picked. Each is SQL with one placeholder for that id.
+ */
 export function options(ctx, d, q = {}) {
   if (isClient(ctx) ? !(d.portal[ctx.portal]?.view || d.portal[ctx.portal]?.options) : (d.scope === 'platform' && ctx.portal !== 'platform') || !(ctx.system || access(d, ctx, 'view') || pickable(ctx).has(d.name))) throw forbidden();
   const byId = q.ids ? { f_id: q.ids } : q;
   const { where, params } = buildQuery(d, ctx, byId, { active: !q.ids });
-  return db.all(`SELECT t.id AS value, ${d.label} AS label FROM ${d.table} t WHERE ${where} ${!q.ids && d.optionsWhere ? `AND ${d.optionsWhere}` : ''} ORDER BY label LIMIT ?`, ...params, q.all && !isClient(ctx) ? 5000 : 100);
+  const given = (rules) => (q.ids ? [] : Object.entries(rules ?? {}).filter(([k]) => Number(q[k]) > 0)); const fit = given(d.optionsFit); const [why] = given(d.optionsWhy); const id = ([k]) => Number(q[k]);
+  const rows = db.all(`SELECT t.id AS value, ${d.label} AS label${why ? `, (${why[1]}) AS why` : ''} FROM ${d.table} t WHERE ${where} ${!q.ids && d.optionsWhere ? `AND ${d.optionsWhere}` : ''} ${fit.map(([, sql]) => `AND ${sql}`).join(' ')} ORDER BY label LIMIT ?`, ...(why ? [id(why)] : []), ...params, ...fit.map(id), q.all && !isClient(ctx) ? 5000 : 100);
+  return why ? rows.map(({ why: reason, ...o }) => (reason ? { ...o, why: reason } : o)) : rows;
 }
 
 function checkRefs(ctx, fields, data, errors) {

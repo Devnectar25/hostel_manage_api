@@ -1,6 +1,8 @@
 // End-to-end API tests on an in-memory database, through real HTTP requests.
 process.env.DB_MEMORY = '1';
 process.env.DATA_DIR = './data/test';
+const { default: fs } = await import('node:fs'); const { default: os } = await import('node:os'); const { default: path } = await import('node:path');
+const bridgeDir = process.env.BRIDGE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-'));
 const { test, before, after } = await import('node:test');
 const { default: assert } = await import('node:assert/strict');
 const { app } = await import('../src/app.js');
@@ -59,7 +61,7 @@ before(async () => {
   U.gate = await byOtp(DEMO.gate); U.resident = await byOtp(phoneOf(S.first[0])); U.mate = await byOtp(phoneOf(S.first[1])); U.parent = await byOtp(db.val('SELECT guardian_phone FROM residents WHERE id=?', S.first[0])); U.other = await byPassword('owner@bluegate.test');
   const f = { facility: S.boys }; const block = await U.admin.post('/r/blocks', { name: 'Test Block' }, f); const floor = await U.admin.post('/r/floors', { block_id: block.id, name: 'First', level: 1 }, f); await U.admin.post('/r/rooms/bulk/generate', { floor_id: floor.id, from: 801, to: 815, type: 'double' });
 });
-after(() => { clock.set(null); server.close(); });
+after(() => { clock.set(null); server.close(); try { fs.rmSync(bridgeDir, { recursive: true, force: true }); } catch { /* Windows may still hold the stand-in for a moment */ } });
 
 test('sign-in rules: wrong password, OTP limits, 2FA, sessions and CSRF header', async () => {
   await client().fails('POST', '/auth/login', 401, { email: DEMO.admin, password: 'nope' }); await client().fails('GET', '/me', 401);
@@ -141,6 +143,25 @@ test('booking, check-in with pro-rata bill, recurring invoices, concession and a
   await U.manager.fails('POST', `/r/allotments/${stay}/checkout`, 400, { exit_date: '2027-04-16', reason: 'job_change' }); const out = await U.manager.post(`/r/allotments/${stay}/checkout`, { exit_date: '2027-04-16', reason: 'job_change', keys_returned: true, damages: [{ amount: 30000, description: 'Broken chair' }] }); assert.equal(out.settlement.net, view.net); assert.equal(balance(r.id), view.net); assert.equal(db.val('SELECT status FROM beds WHERE id=?', bed), 'available'); await me2.get(`/stays/${stay}/settlement.pdf`); checkBooks(); clock.set(null);
 });
 
+test('bed lists leave out hostels that are not for the resident, and residents who do not suit the chosen bed say why', async () => {
+  const woman = await newResident({ gender: 'female' }); const man = await newResident(); const other = await newResident({ gender: 'other' }); const [boysBed] = bedsFree(S.boys, 'double'); const [girlsBed] = bedsFree(S.girls, 'triple');
+  const beds = async (id, opts) => (await U.manager.get(`/options/beds?f_status=available&all=1${id ? `&resident=${id}` : ''}`, undefined, opts)).map((o) => o.value); const all = await beds(); assert.ok(all.includes(boysBed) && all.includes(girlsBed));
+  const hers = await beds(woman.id); assert.ok(hers.includes(girlsBed) && !hers.includes(boysBed)); const his = await beds(man.id); assert.ok(his.includes(boysBed) && !his.includes(girlsBed)); assert.deepEqual(await beds(other.id), all);
+  assert.equal(new Set(db.all(`SELECT facility_id FROM beds WHERE id IN (${hers.join(',')})`).map((b) => b.facility_id)).has(S.boys), false); assert.deepEqual(await beds(woman.id, { facility: S.boys }), []); assert.ok((await U.manager.get(`/options/beds?ids=${boysBed}&resident=${woman.id}`)).length === 1);
+  const people = await U.manager.get(`/options/residents?q=Test%20Person&all=1&bed=${boysBed}`); const why = (r) => people.find((o) => o.value === r.id).why; assert.match(why(woman), /boys hostel/); assert.equal(why(man), undefined); assert.equal(why(other), undefined);
+  const e = await U.manager.fails('POST', '/r/bookings', 400, { resident_id: woman.id, bed_id: boysBed, fee_plan_id: plan(S.boys, 'double'), check_in: today() }); assert.equal(e.fields.bed_id, 'This is a boys hostel');
+});
+
+test('fee plan lists hold only the plans that can be saved with the chosen bed', async () => {
+  const all = await U.manager.get('/options/fee_plans?all=1'); let some = 0;
+  for (const [fid, type] of [[S.boys, 'double'], [S.boys, 'triple'], [S.girls, 'triple'], [S.girls, 'double']]) {
+    const [bed] = bedsFree(fid, type); if (!bed) continue; const got = (await U.manager.get(`/options/fee_plans?all=1&bed=${bed}`)).map((o) => o.value); some += got.length;
+    assert.deepEqual(got.sort(), db.all("SELECT id FROM fee_plans WHERE facility_id=? AND room_type=? AND status='active'", fid, type).map((p) => p.id).sort()); assert.ok(got.length < all.length);
+  }
+  assert.ok(some > 1); const r = await newResident(); const [bed] = bedsFree(S.boys, 'double'); assert.equal((await U.manager.fails('POST', '/r/bookings', 400, { resident_id: r.id, bed_id: bed, fee_plan_id: plan(S.girls, 'double'), check_in: today() })).fields.fee_plan_id, 'This plan belongs to another facility');
+  const meta = (await U.manager.get('/meta')).resources; for (const x of [meta.bookings.fields, meta.allotments.fields, meta.allotments.actions.transfer.fields]) assert.deepEqual([x.fee_plan_id.with, Boolean(x.fee_plan_id.first)], [{ bed: 'bed_id' }, true]);
+});
+
 test('refund flow: advance, approval limit, payout and no double refund', async () => {
   for (const k of ['admin', 'manager', 'warden', 'accounts']) U[k] = await byPassword(DEMO[k]);
   const r = await checkedIn(); const due = balance(r.id); await U.accounts.post('/r/payments', { resident_id: r.id, date: today(), amount: due + 300000, mode: 'cash' }); assert.equal(balance(r.id), -300000); await U.accounts.fails('POST', '/r/refunds', 400, { resident_id: r.id, amount: 400000, reason: 'Too much' });
@@ -188,6 +209,90 @@ test('attendance: schedule, manual, QR, geofence, closing alerts, corrections an
   const qr = (await me.get('/my/home')).qr; assert.equal((await w.post('/attendance/scan', { roll_call_id: call.id, code: qr })).status, 'present'); await w.fails('POST', '/attendance/scan', 400, { roll_call_id: call.id, code: qr.slice(0, -1) + (qr.endsWith('0') ? '1' : '0') }); await mate.fails('POST', '/attendance/check-in', 400, { lat: 13.5, lng: 77.6 }); await mate.fails('POST', '/attendance/check-in', 400, { lat: 12.9352, lng: 77.6245 }); await mate.post('/attendance/check-in', { lat: 12.9353, lng: 77.6246, selfie: await upload(mate) });
   const dev = await w.post('/r/devices', { name: 'Face 1', kind: 'face' }); const { secret } = await w.post(`/r/devices/${dev.id}/new_key`); await U.admin.put(`/settings/attendance?scope=${S.boys}`, { modes: ['manual', 'qr', 'app', 'device'] }).catch(async () => (await byPassword(DEMO.admin)).put(`/settings/attendance?scope=${S.boys}`, { modes: ['manual', 'qr', 'app', 'device'] })); const punch = await fetch(`${base}/api/integrations/attendance`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': secret }, body: JSON.stringify({ resident_id: S.first[2] }) }); assert.equal(punch.status, 200, await punch.text()); assert.equal((await fetch(`${base}/api/integrations/attendance`, { method: 'POST', headers: { 'x-api-key': 'no' } })).status, 401);
   const r = await w.post(`/r/roll_calls/${call.id}/close`); assert.match(r.message, /absent/); const absent = db.get("SELECT * FROM attendance WHERE roll_call_id=? AND status='absent'", call.id); await w.fails('POST', `/r/attendance/${absent.id}/correct`, 400, { status: 'present' }); await w.post(`/r/attendance/${absent.id}/correct`, { status: 'present', reason: 'Was in the library' }); assert.ok(db.val("SELECT COUNT(*) FROM audit_log WHERE entity='attendance' AND action='correction'")); const month = await w.get('/attendance/month'); assert.ok(month.rows.length); clock.set(null);
+});
+
+test('one device for roll calls and the gate: first scan marks present, later scans check out and in', async () => {
+  const w = await byPassword(DEMO.warden); const id = S.first[2]; const day = addDays(today(), 1); const dev = await w.post('/r/devices', { name: 'Door', kind: 'face', purpose: 'both' }); const { secret } = await w.post(`/r/devices/${dev.id}/new_key`);
+  const scan = async (time, n) => { clock.set(new Date(+at(day, time.slice(0, 5)) + Number(time.slice(6) || 0) * 1000).toISOString()); const r = await fetch(`${base}/api/integrations/attendance`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': secret }, body: JSON.stringify({ resident_id: id, scan: n }) }); const b = await r.json(); return b.status ?? `${r.status} ${b.error}`; };
+  const me = await byOtp(phoneOf(id)); const seen = async () => { const s = await me.get('/my/scan'); return [s.scan?.result ?? null, s.inside]; }; const version = async () => (await me.get('/changes')).v; assert.equal((await seen())[1], true); const v0 = await version();
+  const logs = () => db.all("SELECT direction FROM gate_logs WHERE resident_id=? AND method='device' ORDER BY id", id).map((x) => x.direction).join();
+  assert.equal(await scan('10:00', 'a'), 'checked out'); assert.equal(await scan('10:00', 'a'), 'checked out'); assert.equal(await scan('10:05', 'a'), 'checked out'); assert.equal(logs(), 'out');
+  assert.deepEqual(await seen(), ['checked out', false]); assert.notEqual(await version(), v0); // the resident sees the result, and open screens reload
+  assert.equal(await scan('12:00', 'b'), 'checked in'); assert.equal(await scan('12:00:20', 'c'), 'already recorded'); assert.deepEqual(await seen(), ['already recorded', true]); assert.equal(await scan('18:00', 'd'), 'checked out'); assert.equal(logs(), 'out,in,out');
+  clock.set(at(day, '21:31').toISOString()); await runJob('rollcalls'); const call = db.get("SELECT * FROM roll_calls WHERE facility_id=? AND date=? AND status='open'", S.boys, day); assert.ok(call); const st = () => db.get('SELECT status, mode FROM attendance WHERE roll_call_id=? AND resident_id=?', call.id, id);
+  assert.equal(await scan('21:32', 'e'), 'present'); assert.deepEqual({ ...st() }, { status: 'present', mode: 'device' }); assert.equal(logs(), 'out,in,out,in'); assert.deepEqual(await seen(), ['present', true]); assert.equal((await me.get('/my/scan')).scan.call, call.name); assert.equal(await scan('21:32', 'f'), 'already recorded');
+  assert.equal(await scan('21:40', 'g'), 'checked out'); assert.equal(st().status, 'present'); assert.match(await scan('23:30', 'h'), /checked in/); assert.match(await scan('23:35', 'i'), /^409 The gate is closed/); const no = (await me.get('/my/scan')).scan; assert.equal(no.result, 'error'); assert.match(no.message, /The gate is closed/);
+  // The gate console lists the device and who scanned, newest first; a scan that marks and checks in is one line.
+  const console1 = await U.gate.get('/gate/devices'); const card = console1.scans.map((x) => x.result); assert.deepEqual(console1.devices.filter((x) => x.id === dev.id), [{ id: dev.id, name: 'Door', facility: db.val('SELECT name FROM facilities WHERE id=?', S.boys), state: 'unknown' }]); assert.match(card[0], /^Not saved: The gate is closed/); assert.equal(card.length, 4); assert.ok(card.includes('Checked in')); assert.equal(console1.scans[0].name, db.val('SELECT name FROM residents WHERE id=?', id)); assert.ok(!JSON.stringify(console1).includes('api_key'));
+  await U.mess.fails('GET', '/gate/devices', 403); await U.resident.fails('GET', '/gate/devices', 403); assert.ok(!(await U.other.get('/gate/devices')).devices.length); await U.warden.fails('GET', '/my/scan', 403); clock.set(null);
+});
+
+test('connect device: who may use it, address checks, state, scans and stopping, with a stand-in for the device program', { skip: process.platform !== 'win32' && 'needs Windows' }, async () => {
+  const w = await byPassword(DEMO.warden); const id = S.first[2]; assert.deepEqual(await w.get('/device-bridge'), { available: false }); await w.fails('POST', '/device-bridge/connect', 400, {});
+  // The stand-in is Node under the program's name, running app.js. It prints what bridge.exe prints and ends when its input closes.
+  fs.copyFileSync(process.execPath, path.join(bridgeDir, 'bridge.exe')); fs.writeFileSync(path.join(bridgeDir, 'bridge.env'), `DEVICE_IP=192.168.50.1\r\nDEVICE_PASSWORD=77\r\nAPI_KEY=secret-key\r\nUSERS=2:${id},9:999999:X\r\n`);
+  fs.writeFileSync(path.join(bridgeDir, 'app.js'), `const say = (t) => console.log('2026-01-05 21:30:00 ' + t);
+    if (process.env.DATABASE_URL || process.env.DB_MEMORY) say('Check bridge.env: it was given the settings of the server');
+    say('Connected to the device.'); say('Scan by device user 2 at 21:30:01: the app did not answer (Timeout). Trying again.'); say('Scan by device user 2 at 21:30:01: resident ${id} marked present.');
+    say('Scan by device user 3 at 21:30:05: ignored, this user is not linked to a resident.'); say('Scan by device user 2 at 21:31:00: NOT RECORDED for resident ${id}: The gate is closed');
+    process.stdin.resume().on('end', () => process.exit(0));`);
+  const until = async (state) => { for (let i = 0; i < 100; i++) { const d = await w.get('/device-bridge'); if (d.state === state && (state === 'off' || d.events.length === 3)) return d; await new Promise((r) => { setTimeout(r, 100); }); } return assert.fail(`never ${state}`); };
+  for (const c of [U.resident, U.mess, U.other]) { await c.fails('GET', '/device-bridge', 403); await c.fails('POST', '/device-bridge/connect', 403, {}); }
+  for (const address of ['8.8.8.8', '192.168.1.999', 'localhost', '192.168.1.5\nAPI_URL=http://x', '127.0.0.1']) assert.ok((await w.fails('POST', '/device-bridge/connect', 400, { address })).fields.address);
+  assert.equal((await w.post('/device-bridge/connect', { address: '192.168.050.007' })).address, '192.168.50.7'); const d = await until('connected');
+  assert.deepEqual(d.events.map((e) => [e.user, e.result, e.tone]), [[2, 'Not recorded: The gate is closed', 'bad'], [3, 'Not linked to a resident', 'plain'], [2, 'Marked present', 'good']]);
+  assert.equal(d.problem, null); assert.deepEqual(d.people.map((p) => [p.user, p.id]), [[2, id]]); assert.equal(d.events[0].name, d.people[0].name); assert.ok(!/secret-key|77/.test(JSON.stringify({ ...d, people: [], events: [] })));
+  const env = fs.readFileSync(path.join(bridgeDir, 'bridge.env'), 'utf8'); assert.match(env, /^DEVICE_IP=192\.168\.50\.7\r?\nDEVICE_PASSWORD=77\r\nAPI_KEY=secret-key\r\nUSERS=/);
+  // A resident sees whether the device is ready for them. Its record is recognised by the key.
+  const rec = await w.post('/r/devices', { name: 'Lobby', kind: 'face', purpose: 'both' }); const { secret } = await w.post(`/r/devices/${rec.id}/new_key`); fs.writeFileSync(path.join(bridgeDir, 'bridge.env'), env.replace('secret-key', secret));
+  const me = await byOtp(phoneOf(id)); const lobby = async (c) => (await c.get('/my/home')).checkin.devices.find((x) => x.id === rec.id); assert.deepEqual(await lobby(me), { id: rec.id, name: 'Lobby', state: 'ready' }); assert.equal((await lobby(U.resident)).state, 'not_linked');
+  await w.post('/device-bridge/disconnect', {}); assert.equal((await lobby(me)).state, 'offline'); await w.post('/device-bridge/connect', {}); await until('connected'); assert.ok((await me.get('/my/home')).checkin.devices.filter((x) => x.id !== rec.id).every((x) => x.state === 'unknown'));
+  await w.fails('POST', '/device-bridge/find', 400, {}); await w.post('/device-bridge/connect', {}); assert.equal((await w.post('/device-bridge/disconnect', {})).state, 'off'); const rows = db.all("SELECT * FROM audit_log WHERE entity='devices' AND action LIKE 'device %connected%' ORDER BY id").map((x) => x.action);
+  assert.deepEqual(rows, ['device connected at a new address', 'device disconnected', 'device connected', 'device disconnected']);
+  // After a restart: connects again only if nobody pressed Disconnect, and waits for the old program to end.
+  const { resumeDevice } = await import('../src/bridge.js'); const keep = path.join(bridgeDir, 'keep-connected'); const real = fs.readFileSync(path.join(bridgeDir, 'app.js'), 'utf8'); assert.ok(!fs.existsSync(keep));
+  resumeDevice(); assert.equal((await w.get('/device-bridge')).state, 'off'); await w.post('/device-bridge/connect', {}); assert.ok(fs.existsSync(keep)); await w.post('/device-bridge/disconnect', {}); assert.ok(!fs.existsSync(keep));
+  const busy = `const f = require('fs'); if (!f.existsSync('second')) { f.writeFileSync('second', ''); console.log('The bridge is already running on this computer.'); } else {`; fs.writeFileSync(path.join(bridgeDir, 'app.js'), `${busy} ${real} }`); fs.writeFileSync(keep, '');
+  resumeDevice(); assert.equal((await until('connected')).problem, null); await w.post('/device-bridge/disconnect', {}); fs.rmSync(path.join(bridgeDir, 'second')); fs.writeFileSync(keep, '');
+  resumeDevice(); for (let i = 0; i < 100 && !fs.existsSync(path.join(bridgeDir, 'second')); i++) await new Promise((r) => { setTimeout(r, 50); }); await new Promise((r) => { setTimeout(r, 300); });
+  assert.equal((await w.get('/device-bridge')).state, 'connecting'); assert.equal((await w.post('/device-bridge/disconnect', {})).state, 'off'); await new Promise((r) => { setTimeout(r, 3300); }); assert.equal((await w.get('/device-bridge')).state, 'off');
+  // Finding the device: two computers answer on the port, and only one of them is the device.
+  const { default: net } = await import('node:net'); const up = ['127.0.0.2', '127.0.0.3'].map((h) => net.createServer((s) => s.destroy())); const listen = (s, port, h) => new Promise((r) => { s.listen(port, h, r); });
+  await listen(up[0], 0, '127.0.0.2'); const { port } = up[0].address(); await listen(up[1], port, '127.0.0.3'); process.env.BRIDGE_SEARCH = '127.0.0.2,127.0.0.3,127.0.0.4';
+  fs.appendFileSync(path.join(bridgeDir, 'bridge.env'), `DEVICE_PORT=${port}\r\n`); fs.writeFileSync(path.join(bridgeDir, 'check.js'), "const ok = process.argv[2] === '127.0.0.3'; console.log(ok ? 'Device: Z903' : 'No device.'); process.exitCode = ok ? 0 : 4;");
+  assert.deepEqual(await w.post('/device-bridge/find', {}), { found: [{ address: '127.0.0.3', model: 'Z903' }] }); await U.other.fails('POST', '/device-bridge/find', 403, {}); up.forEach((s) => s.close()); assert.deepEqual(await w.post('/device-bridge/find', {}), { found: [] });
+  fs.writeFileSync(path.join(bridgeDir, 'app.js'), "console.log('The bridge is already running on this computer.');"); await w.post('/device-bridge/connect', {}); assert.match((await until('off')).problem, /already open in another window/);
+});
+
+test('faces at the device: registering, linking, cameras refused, deleting and leaving, with a stand-in for the device program', { skip: process.platform !== 'win32' && 'needs Windows' }, async () => {
+  const w = await byPassword(DEMO.warden); const file = (n) => path.join(bridgeDir, n); const rec = await w.post('/r/devices', { name: 'Reception', kind: 'face', purpose: 'both' }); const { secret } = await w.post(`/r/devices/${rec.id}/new_key`); const [first, second] = [await newResident(), await newResident()]; for (const r of [first, second]) db.update('residents', r.id, { status: 'active' });
+  fs.copyFileSync(process.execPath, file('bridge.exe')); fs.writeFileSync(file('bridge.env'), `DEVICE_IP=192.168.50.1\r\nAPI_KEY=${secret}\r\nUSERS=2:${S.first[2]}\r\n`); fs.writeFileSync(file('people.json'), JSON.stringify({ 1: 'fm', 2: 'f', 3: 'f' })); fs.writeFileSync(file('look'), 'no'); fs.writeFileSync(file('names.json'), JSON.stringify({ 1: 'Old name' })); const names = () => JSON.parse(fs.readFileSync(file('names.json'), 'utf8'));
+  fs.writeFileSync(file('app.js'), `const fs = require('fs'); const say = (t) => console.log('2026-01-05 21:30:00 ' + t); let open = 0; const read = () => JSON.parse(fs.readFileSync('people.json')); const save = (p) => fs.writeFileSync('people.json', JSON.stringify(p));
+    const list = () => say('Device users: ' + Object.entries(read()).map((p) => p.join(':')).join(',')); say('Connected to the device.'); list();
+    const end = (t) => { say('Face ' + open + ': ' + t); open = 0; list(); }; setInterval(() => { if (open && fs.readFileSync('look', 'utf8') === 'yes') { save({ ...read(), [open]: 'f' }); end('registered.'); } }, 50);
+    require('readline').createInterface({ input: process.stdin }).on('line', (l) => { fs.appendFileSync('asked', l + ';'); const [c, a, b] = l.split(' '); const p = read(); if (c === 'users') list(); if (c === 'name') { const f = 'names.json'; const n = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f)) : {}; const had = n[a]; if (!had) fs.writeFileSync(f, JSON.stringify({ ...n, [a]: Buffer.from(b, 'base64').toString() })); say('Name ' + a + ': ' + (had ? 'kept.' : 'saved.')); }
+      if (c === 'register') { open = +a || Math.max(+b, ...Object.keys(p)) + 1; say('Face ' + open + ': waiting for the person.'); } if (c === 'cancel') end('not registered, it was cancelled.');
+      if (c === 'remove') { if ((p[a] || '').includes('m')) say('Face ' + a + ': not removed, they are a manager of the device.'); else { delete p[a]; save(p); say('Face ' + a + ': removed.'); } list(); } }).on('close', () => process.exit(0));`);
+  const see = (r) => w.get(`/device-bridge/register/${r.id}`); const until = async (f, what) => { for (let i = 0; i < 100; i++) { const v = await f(); if (v) return v; await new Promise((r) => { setTimeout(r, 50); }); } return assert.fail(`never ${what}`); }; const stage = (r, s) => until(async () => { const d = await see(r); return d.stage === s && d; }, s);
+  const users = () => /^USERS=(.*)$/m.exec(fs.readFileSync(file('bridge.env'), 'utf8'))[1].trim(); const people = () => JSON.parse(fs.readFileSync(file('people.json'), 'utf8')); const row = async (id) => (await w.get('/face/residents')).rows.find((x) => x.id === id); const go = (r, more) => ['/device-bridge/register', { resident_id: r.id, consent: true, ...more }];
+  await w.fails('POST', ...[go(first)[0], 400, go(first)[1]]); await w.post('/device-bridge/connect', {}); await until(async () => (await see(first)).unlinked.length, 'listed'); assert.deepEqual((await see(first)).unlinked, [1, 3]);
+  for (const c of [U.resident, U.mess, U.laundry]) await c.fails('POST', '/device-bridge/register', 403, go(first)[1]); await U.other.fails('POST', '/device-bridge/register', 404, go(first)[1]); assert.ok((await w.fails('POST', '/device-bridge/register', 400, { resident_id: first.id })).fields.consent);
+  // Cancelled, then done: the resident gets a number above every number used before, and consent is recorded.
+  await w.post(...go(first)); assert.equal((await stage(first, 'waiting')).user, 4); await w.fails('POST', '/device-bridge/register', 409, go(second)[1]); assert.equal((await see(second)).stage, null); await w.post(`/device-bridge/register/${first.id}/cancel`, {}); assert.match((await stage(first, 'failed')).message, /cancelled/); assert.equal(users(), `2:${S.first[2]}`); assert.equal((await row(first.id)).registered, false);
+  fs.writeFileSync(file('look'), 'yes'); await w.post(...go(first)); assert.equal((await stage(first, 'done')).user, 4); assert.equal(users(), `2:${S.first[2]},4:${first.id}`); const p = db.get('SELECT * FROM face_profiles WHERE resident_id=?', first.id); assert.equal(p.status, 'device'); assert.ok(p.consent_at && p.consent_by); assert.equal(db.val('SELECT COUNT(*) FROM face_samples WHERE profile_id=?', p.id), 0);
+  // The device gets the name of the person registered, and of others only when staff ask. A name it already has is kept.
+  await until(async () => (await see(first)).name === 'saved', 'named'); assert.equal(names()[4], first.name); assert.deepEqual(Object.keys(names()), ['1', '4']); assert.match((await w.post(`/device-bridge/register/${S.first[2]}/name`, {})).message, /as user 2$/); assert.equal(names()[2], db.val('SELECT name FROM residents WHERE id=?', S.first[2])); await w.post(`/device-bridge/register/${S.first[2]}/name`, {}).then((x) => assert.match(x.message, /already has a name/)); await w.fails('POST', `/device-bridge/register/${second.id}/name`, 400, {}); await U.mess.fails('POST', `/device-bridge/register/${first.id}/name`, 403, {});
+  const is = await row(first.id); assert.deepEqual([is.registered, is.at_device, is.device_user], [true, true, 4]); await w.fails('POST', '/device-bridge/register', 409, go(first)[1]); assert.match(fs.readFileSync(file('asked'), 'utf8'), /reload/);
+  // A face that is already on the device is linked by its number, once.
+  await w.fails('POST', '/device-bridge/register', 400, go(second, { user: 2 })[1]); await w.fails('POST', '/device-bridge/register', 400, go(second, { user: 9 })[1]); await w.post(...go(second, { user: 1 })); assert.equal((await see(second)).stage, 'done'); await until(async () => (await see(second)).name === 'kept', 'kept'); assert.equal(names()[1], 'Old name'); assert.ok(users().endsWith(`1:${second.id}`)); assert.deepEqual((await see(second)).unlinked, [3]);
+  // Cameras are refused here, for registering and for checking in.
+  await w.fails('POST', '/face/register', 400, { resident_id: first.id, consent: true, samples: [] }); const me = await byOtp(first.phone); await me.post('/me/consent'); const mine = await me.get('/face/me'); assert.deepEqual([mine.at_device, mine.on_device], [true, true]);
+  // Deleting: the scans stop counting and the face leaves the device. A manager of the device keeps theirs, and staff are told.
+  assert.match((await w.del(`/face/profile/${second.id}`, { reason: 'Asked for it' })).message, /one of its managers/); assert.equal(people()[1], 'fm'); assert.ok(!users().includes(`:${second.id}`)); assert.match((await me.del('/face/me')).message, /removed from the face device/); await until(() => !people()[4], 'removed'); assert.equal(users(), `2:${S.first[2]}`); await until(() => !fs.existsSync(file('faces-to-remove')), 'settled'); await w.fails('DELETE', `/face/profile/${first.id}`, 404, { reason: 'Again please' });
+  // Left the hostel while the device was away: removed when it connects next, and the number is not used again before that.
+  await w.post(...go(first)); const { user } = await stage(first, 'done'); await w.post('/device-bridge/disconnect', {}); db.update('residents', first.id, { status: 'exited' }); const { runRetention } = await import('../src/modules/residents.js'); const { systemContext } = await import('../src/core/context.js'); tx(() => runRetention(systemContext(S.vendor), S.boys, () => {}));
+  assert.equal(users(), `2:${S.first[2]}`); assert.equal(fs.readFileSync(file('faces-to-remove'), 'utf8'), String(user)); assert.ok(people()[user]); await w.post('/device-bridge/connect', {}); await until(() => !people()[user], 'removed later'); await until(() => !fs.existsSync(file('faces-to-remove')), 'settled');
+  assert.ok(!JSON.stringify(await see(second)).includes(secret)); await w.post('/device-bridge/disconnect', {}); fs.rmSync(file('bridge.env'));
 });
 
 test('emergency: SOS, escalation, responder details, checklist, broadcast', async () => {
@@ -417,6 +522,8 @@ test('the accounting export balances and includes deposits and refunds', async (
 
 test('mobile boxes keep at most 10 digits and drop +91 or a leading 0', () => {
   for (const [typed, kept] of [['4569876875433223546', '4569876875'], ['+91 98765 43210', '9876543210'], ['919876543210', '9876543210'], ['09876543210', '9876543210'], ['98a7-65', '98765'], ['9198765432', '9198765432']]) assert.equal(phoneInput(typed), kept, typed);
+  for (const full of ['9876543210', '9123456789', '0000000000', '0987654321']) for (const more of [`${full}5`, `5${full}`, `${full.slice(0, 4)}5${full.slice(4)}`]) assert.equal(phoneInput(more, full), full, `${more} typed into a full box`);
+  assert.equal(phoneInput('+91 98765 43210', '9123456789'), '9876543210', 'a pasted number replaces a full box'); assert.equal(phoneInput('912345678', '9123456789'), '912345678', 'digits can still be deleted');
 });
 
 test('breaks: a resident steps out with a printed pass and is back by scanning it or their ID', async () => {

@@ -4,14 +4,15 @@ import { resource } from '../core/registry.js';
 import { db, tx } from '../core/db.js';
 import { withErasure } from '../core/guards.js';
 import { change, insert, load, transition } from '../core/engine.js';
-import { activity } from '../core/context.js';
+import { IN, activity } from '../core/context.js';
 import { checkOtp, endUserSessions, issueOtp } from '../core/auth.js';
 import { getSettings } from '../core/settings.js';
 import { addDays, addMonths, bad, conflict, daysBetween, fieldError, fmtDate, nowIso, rupees, today } from '../core/util.js';
 import { OFFLINE, balanceOf, createInvoice, creditNote, headByCode, post, recordPayment, residentInfo, tell, tellStaff, useAdvance } from './billing.js';
 import { addLiveNotices, triggerSurvey } from './community.js';
 import { exitElectricity } from './charges.js';
-import { ROOM_TYPES } from './setup.js';
+import { ROOM_TYPES, wrongHostel } from './setup.js';
+import { forgetFace, linkedFaces } from '../bridge.js';
 import { deleteProfile as deleteFaceProfile, log as logFace } from '../face/store.js';
 
 const GENDERS = ['male', 'female', 'other'];
@@ -22,6 +23,7 @@ const MONTHS = { monthly: 1, quarterly: 3, semester: 6, annual: 12 };
 const feeItems = (label) => f.items(label, { fields: { head_id: f.ref('Charge head', 'charge_heads', { required: true }), amount: f.money('Amount', { required: true, min: 100 }) } });
 resource('fee_plans', {
   title: 'Fee plan', plural: 'Fee plans', module: 'fees', label: 't.name', sort: 't.name', optionsWhere: "t.status='active'",
+  optionsFit: { bed: 'EXISTS (SELECT 1 FROM beds b JOIN rooms r ON r.id=b.room_id WHERE b.id=? AND b.facility_id=t.facility_id AND r.type=t.room_type)' }, // the same rule as checkPlan
   fields: {
     name: f.text('Plan name', { required: true, list: true }), room_type: f.select('Room type', ROOM_TYPES, { required: true, list: true, filter: true }), ac: f.bool('For AC rooms', { list: true, filter: true }),
     frequency: f.select('Billing frequency', Object.keys(MONTHS), { required: true, default: 'monthly', list: true, filter: true }),
@@ -174,6 +176,7 @@ resource('waitlist', {
 const DOC = ['Aadhaar', 'Passport', 'Driving licence', 'Voter ID', 'PAN', 'College ID'].map((v) => ({ value: v, label: v }));
 resource('residents', {
   title: 'Resident', plural: 'Residents', module: 'residents', label: 't.name', search: ['phone', 'email', 'institute', 'bed_id'], sort: 't.name', importable: true, optionsWhere: "t.status<>'exited'",
+  optionsWhy: { bed: `SELECT 'The chosen bed is in a '||fa.type||' hostel' FROM beds b JOIN facilities fa ON fa.id=b.facility_id WHERE b.id=? AND b.vendor_id=t.vendor_id AND ${wrongHostel('fa.type', 't.gender')}` },
   duplicate: 'Another resident already uses this mobile number', portal: { resident: { view: true, edit: true, fields: ['email', 'photo', 'emergency_name', 'emergency_phone', 'emergency_relation', 'medical_notes', 'food_pref', 'id_docs'] }, parent: { view: true, hide: ['id_docs', 'id_number'] } },
   fields: {
     name: f.text('Full name', { required: true, min: 2, list: true }), phone: f.phone('Mobile', { required: true, list: true }), email: f.email('Email'), gender: f.select('Gender', GENDERS, { required: true, list: true, filter: true }), dob: f.date('Date of birth'), photo: f.file('Photo'),
@@ -212,6 +215,8 @@ resource('residents', {
 });
 
 /* ---------- stays ---------- */
+const PLAN_FOR_BED = { with: { bed: 'bed_id' }, first: 'Choose the bed first. The plans for its room are then listed here.', none: 'This hostel has no active fee plan for this room type. Add one under Fees, or choose another bed.' };
+const NO_BED = 'No free bed for this resident in this hostel. Choose another hostel at the top of the page, or check the gender in their record.';
 function checkBed(ctx, bedId, resident, field = 'bed_id') {
   const bed = db.get('SELECT b.*, r.type, r.status room_status, fa.type ftype, fa.status fstatus FROM beds b JOIN rooms r ON r.id=b.room_id JOIN facilities fa ON fa.id=b.facility_id WHERE b.id=?', bedId);
   const mine = db.get("SELECT 1 x FROM bookings WHERE bed_id=? AND resident_id=? AND status='reserved'", bedId, resident.id);
@@ -230,7 +235,7 @@ function checkPlan(planId, bed) {
 resource('bookings', {
   title: 'Booking', plural: 'Bookings', module: 'residents', label: "'Booking #'||t.id", search: ['resident_id'], dateField: 'check_in', no: ['edit', 'delete'], portal: { resident: { view: true }, parent: { view: true } },
   fields: {
-    resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true, foreign: true }), bed_id: f.ref('Bed', 'beds', { required: true, params: { f_status: 'available' }, list: true }), fee_plan_id: f.ref('Fee plan', 'fee_plans', { required: true, list: true }), check_in: f.date('Expected check-in', { required: true, list: true }),
+    resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true, foreign: true, with: { bed: 'bed_id' } }), bed_id: f.ref('Bed', 'beds', { required: true, params: { f_status: 'available' }, with: { resident: 'resident_id' }, none: NO_BED, list: true }), fee_plan_id: f.ref('Fee plan', 'fee_plans', { required: true, ...PLAN_FOR_BED, list: true }), check_in: f.date('Expected check-in', { required: true, list: true }),
     token: f.money('Token amount received', { default: 0, list: true }), token_mode: f.select('Token paid by', ['upi', ...OFFLINE], { virtual: true }), token_ref: f.text('Token reference', { virtual: true }), status: f.select('Status', ['reserved', 'checked_in', 'cancelled'], { form: false, list: true, filter: true }),
   },
   hooks: {
@@ -297,7 +302,7 @@ export function settlementPreview(ctx, a, exitDate, damages = [], reading = null
 resource('allotments', {
   title: 'Stay', plural: 'Stays', module: 'residents', importable: true, label: "(SELECT name FROM residents WHERE id=t.resident_id)||' – stay #'||t.id", search: ['resident_id', 'bed_id'], dateField: 'start_date', no: ['edit', 'delete'], createWith: (ctx, d) => checkIn(ctx, d), portal: { resident: { view: true }, parent: { view: true } },
   fields: {
-    resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true, foreign: true }), bed_id: f.ref('Bed', 'beds', { required: true, params: { f_status: 'available,reserved' }, list: true }), fee_plan_id: f.ref('Fee plan', 'fee_plans', { required: true, list: true }),
+    resident_id: f.ref('Resident', 'residents', { required: true, list: true, filter: true, foreign: true, with: { bed: 'bed_id' } }), bed_id: f.ref('Bed', 'beds', { required: true, params: { f_status: 'available,reserved' }, with: { resident: 'resident_id' }, none: NO_BED, list: true }), fee_plan_id: f.ref('Fee plan', 'fee_plans', { required: true, ...PLAN_FOR_BED, list: true }),
     start_date: f.date('Check-in date', { required: true, list: true }), end_date: f.date('Check-out date', { form: false, list: true }), deposit: f.money('Security deposit', { help: 'Leave blank to use the fee plan' }), lock_in_months: f.number('Lock-in (months)', { min: 0, max: 36, integer: true, default: 0 }),
     billed_before: f.date('Fees already paid until', { help: 'Only for residents moved from another system. Billing starts after this date.' }), deposit_collected: f.bool('Deposit already collected', { virtual: true, help: 'The deposit is held for the resident without a new bill' }),
     status: f.select('Status', ['active', 'ended'], { form: false, list: true, filter: true }), items: f.json('Custom fees', { form: false }), billed_until: f.date('Billed until', { form: false }), lock_from: f.date('Lock-in counted from', { form: false }),
@@ -328,7 +333,7 @@ resource('allotments', {
     },
     withdraw_notice: { label: 'Withdraw notice', when: (r) => r.status === 'active' && Boolean(r.notice_date), confirm: true, run(ctx, r) { transition(ctx, 'allotments', r, { notice_date: null, expected_exit: null, exit_reason: null }, 'Notice withdrawn'); change(ctx, 'residents', r.resident_id, { status: 'active' }); } },
     transfer: {
-      label: 'Transfer bed', when: (r) => r.status === 'active', fields: { bed_id: f.ref('New bed', 'beds', { required: true, params: { f_status: 'available' } }), fee_plan_id: f.ref('New fee plan', 'fee_plans', { required: true }), date: f.date('Move date', { required: true }), reason: f.text('Reason', { required: true }) },
+      label: 'Transfer bed', when: (r) => r.status === 'active', fields: { bed_id: f.ref('New bed', 'beds', { required: true, params: { f_status: 'available' }, none: NO_BED }), fee_plan_id: f.ref('New fee plan', 'fee_plans', { required: true, ...PLAN_FOR_BED }), date: f.date('Move date', { required: true }), reason: f.text('Reason', { required: true }) },
       run(ctx, r, d) {
         if (d.date > today() || d.date <= r.start_date) throw fieldError('date', 'Choose a date after check-in, up to today');
         const person = db.get('SELECT * FROM residents WHERE id=?', r.resident_id); const bed = checkBed(ctx, d.bed_id, person); checkPlan(d.fee_plan_id, bed);
@@ -391,12 +396,10 @@ function moveRecords(residentId, facilityId) {
 export const requestRulesOtp = (ctx, stayId) => { const a = db.get("SELECT * FROM allotments WHERE id=? AND status='active'", stayId); if (!a || !ctx.residentIds.includes(a.resident_id)) throw bad('Stay not found'); return issueOtp(ctx.user.phone, `rules:${a.id}`, { vendorId: ctx.vendorId, text: 'Use {code} to accept the hostel rules.' }); };
 
 /** Removes personal data of people who left or asked long ago (NFR-03). Financial records are kept. */
-/** The privacy clean-up. The database guards let it blank required personal fields, and only it (see guards.js). */
-export const runRetention = (ctx, facilityId, deleteFile) => tx(() => withErasure(db, () => retain(ctx, facilityId, deleteFile)));
-function retain(ctx, facilityId, deleteFile) {
-  // Face templates are only for checking in: they are deleted as soon as the resident has left.
-  for (const x of db.all("SELECT p.resident_id FROM face_profiles p JOIN residents r ON r.id=p.resident_id WHERE r.facility_id=? AND r.status='exited'", facilityId)) {
-    if (deleteFaceProfile(x.resident_id)) logFace(ctx, { facility_id: facilityId, resident_id: x.resident_id, action: 'delete', status: 'deleted', reason: 'Resident left the hostel' });
+export function runRetention(ctx, facilityId, deleteFile) {
+  // Faces are only for checking in: they are deleted, also from the face device, as soon as the resident has left.
+  for (const x of db.all(`SELECT id resident_id FROM residents WHERE facility_id=? AND status='exited' AND (id IN (SELECT resident_id FROM face_profiles) OR id ${IN})`, facilityId, JSON.stringify([...linkedFaces().keys()]))) {
+    const kept = deleteFaceProfile(x.resident_id); if (forgetFace(x.resident_id) || kept) logFace(ctx, { facility_id: facilityId, resident_id: x.resident_id, action: 'delete', status: 'deleted', reason: 'Resident left the hostel' });
   }
   const days = getSettings(ctx.vendorId, facilityId, 'general').retention_days;
   for (const r of db.all(`SELECT * FROM residents WHERE facility_id=? AND status='exited' AND COALESCE(anonymised,0)=0 AND (SELECT MAX(end_date) FROM allotments WHERE resident_id=residents.id)<?`, facilityId, addDays(today(), -days))) {

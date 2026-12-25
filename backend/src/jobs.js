@@ -81,7 +81,9 @@ export async function tick() {
     }
   } finally { busy = false; }
 }
-export const startJobs = () => { tick(); return setInterval(tick, 15000); };
+// A lost database connection must not stop the server: the next run tries again.
+const safeTick = () => tick().catch((e) => console.error('Jobs did not run:', e.message));
+export const startJobs = () => { safeTick(); return setInterval(safeTick, 15000); };
 /** For serverless hosts, where nothing runs between requests: runs due jobs at most once a minute per server. */
 let lastTick = 0;
 export function tickSoon() {
