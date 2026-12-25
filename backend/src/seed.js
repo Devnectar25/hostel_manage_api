@@ -25,8 +25,9 @@ export function seed({ small = false } = {}) {
   const run = (ctx, name, data) => create(ctx, resources[name], data); const action = (ctx, name, id, a, data = {}) => act(ctx, resources[name], id, a, data);
   const pid = db.insert('users', { name: 'Platform Owner', email: DEMO.platform, password_hash: checkNewPassword(DEMO.password), portal: 'platform', status: 'active', vendor_id: null, created_at: now, updated_at: now });
   const platform = buildContext(db.get('SELECT * FROM users WHERE id=?', pid));
-  const vendor = run(platform, 'vendors', { name: 'Nestway Living', legal_name: 'Nestway Living Pvt Ltd', contact_name: 'Meenal Rao', email: 'hello@demo.test', phone: '9000000000', plan: 'premium', max_facilities: 10, subscription_until: addMonths(day0, 12), admin_name: 'Meenal Rao', admin_email: DEMO.admin, admin_password: DEMO.password });
-  const other = run(platform, 'vendors', { name: 'Blue Gate PG', contact_name: 'Farhan Ali', email: 'info@bluegate.test', phone: '9000000099', plan: 'trial', admin_name: 'Farhan Ali', admin_email: 'owner@bluegate.test', admin_password: DEMO.password });
+  const planId = (code) => db.val('SELECT id FROM plans WHERE code=?', code);
+  const vendor = run(platform, 'vendors', { name: 'Nestway Living', legal_name: 'Nestway Living Pvt Ltd', contact_name: 'Meenal Rao', email: 'hello@demo.test', phone: '9000000000', plan_id: planId('premium'), max_facilities: 10, subscription_until: addMonths(day0, 12), admin_name: 'Meenal Rao', admin_email: DEMO.admin, admin_password: DEMO.password });
+  const other = run(platform, 'vendors', { name: 'Blue Gate PG', contact_name: 'Farhan Ali', email: 'info@bluegate.test', phone: '9000000099', plan_id: planId('trial'), subscription_until: addMonths(day0, 12), admin_name: 'Farhan Ali', admin_email: 'owner@bluegate.test', admin_password: DEMO.password });
   const login = (sql, ...p) => buildContext(db.get(`SELECT * FROM users WHERE ${sql}`, ...p));
   let owner = login('email=?', DEMO.admin);
   const fac = (d) => run(owner, 'facilities', { state: 'Karnataka', contact_phone: '9000000010', legal_entity: 'Nestway Living Pvt Ltd', status: 'active', ...d }).id;

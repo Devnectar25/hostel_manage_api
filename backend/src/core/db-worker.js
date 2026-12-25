@@ -62,7 +62,7 @@ function start() {
       if (tx === 'begin') inTx = true; else if (tx === 'end') inTx = false;
     } catch (e) {
       if (tx === 'end') inTx = false;
-      reply = { error: { message: e.message, code: e.code, detail: e.detail, constraint: e.constraint } };
+      reply = { error: { message: e.message, code: e.code, detail: e.detail, constraint: e.constraint, column: e.column, table: e.table } };
     }
     port.postMessage(reply);
     Atomics.store(signal, 0, 1); Atomics.notify(signal, 0);

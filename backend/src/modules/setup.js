@@ -10,6 +10,9 @@ import { bad, conflict, fieldError, forbidden } from '../core/util.js';
 import { DEFAULT_HEADS } from './billing-defaults.js';
 import { DEFAULT_FINES } from './charges.js';
 
+/** The organisation's owner logins: staff with its built-in Owner role. */
+export const ownerLogins = (vendorId) => db.all("SELECT u.id, u.name FROM users u JOIN roles r ON r.id=u.role_id WHERE u.vendor_id=? AND u.portal='staff' AND r.vendor_id=? AND r.system=1", vendorId, vendorId);
+
 export const GST_RE = '^\\d{2}[A-Z]{5}\\d{4}[A-Z][A-Z\\d]Z[A-Z\\d]$';
 /** Setup lists that can be copied between facilities: which columns identify a record, and whether the copy replaces an existing one. */
 const COPIES = {
@@ -39,17 +42,29 @@ resource('vendors', {
   fields: {
     name: f.text('Business name', { required: true, list: true }), legal_name: f.text('Legal name'), contact_name: f.text('Contact person', { required: true, list: true }),
     email: f.email('Email', { required: true, list: true }), phone: f.phone('Phone', { required: true, list: true }),
-    logo: f.file('Logo'), brand_color: f.color('Brand colour', { default: '#34b3ea' }),
-    plan: f.select('Subscription plan', ['trial', 'standard', 'premium'], { default: 'trial', list: true, filter: true }),
-    subscription_until: f.date('Subscription valid until', { list: true }), max_facilities: f.number('Facility limit', { min: 1, integer: true, default: 5 }),
-    status: f.select('Status', ['active', 'suspended'], { default: 'active', list: true, filter: true }),
+    logo: f.file('Logo'), brand_color: f.color('Brand colour', { default: '#1557c7' }),
+    plan_id: f.ref('Subscription plan', 'plans', { required: true, list: true, filter: true, platformEdit: true, help: 'The plan sets the features, the facility limit and any free trial' }),
+    plan: f.text('', { form: false, secret: true }), // the plan's code, kept for older reports
+    subscription_until: f.date('Subscription valid until', { list: true, platformEdit: true, help: 'Blank: the free trial length of the plan, or no end date' }),
+    max_facilities: f.number('Facility limit', { min: 1, integer: true, platformEdit: true, help: 'Blank: the limit of the plan' }),
+    status: f.select('Status', ['active', 'suspended'], { default: 'active', list: true, filter: true, platformEdit: true }),
     admin_name: f.text('Admin name', { required: true, create: true, virtual: true }), admin_email: f.email('Admin login email', { required: true, create: true, virtual: true }),
     admin_password: f.password('Admin password', { required: true, create: true, virtual: true, help: 'At least 8 characters with a letter and a number' }),
   },
   computed: { facilities: { label: 'Facilities', type: 'number', list: true, sql: 'SELECT COUNT(*) FROM facilities WHERE vendor_id=t.id' } },
   hooks: {
     // A vendor may edit its own profile and branding, but not its subscription.
-    before: (ctx, data, prev) => (prev && ctx.portal !== 'platform' ? { plan: prev.plan, status: prev.status, max_facilities: prev.max_facilities, subscription_until: prev.subscription_until } : {}),
+    before(ctx, data, prev) {
+      if (prev && ctx.portal !== 'platform') return { plan_id: prev.plan_id, plan: prev.plan, status: prev.status, max_facilities: prev.max_facilities, subscription_until: prev.subscription_until };
+      // A new plan brings its code, its facility limit and (for a new customer) its free trial, unless they were typed in.
+      const planId = data.plan_id ?? prev?.plan_id; if (!planId || (prev && data.plan_id == null)) return {};
+      const plan = db.get('SELECT * FROM plans WHERE id=?', planId); if (!plan) throw fieldError('plan_id', 'Choose a plan');
+      if (plan.status !== 'active' && plan.id !== prev?.plan_id) throw fieldError('plan_id', 'This plan is archived. Choose another plan.');
+      const out = { plan: plan.code };
+      if (data.max_facilities == null && (!prev || plan.id !== prev.plan_id)) out.max_facilities = plan.max_facilities;
+      if (!prev && data.subscription_until == null && plan.trial_days > 0) out.subscription_until = new Date(Date.now() + plan.trial_days * 864e5).toISOString().slice(0, 10);
+      return out;
+    },
     created(ctx, vendor, data) {
       const vctx = { ...ctx, vendorId: vendor.id };
       let adminRole;
@@ -58,17 +73,80 @@ resource('vendors', {
       if (db.get("SELECT 1 x FROM users WHERE email=? AND portal IN ('staff','platform')", data.admin_email)) throw fieldError('admin_email', 'This email already has an account');
       insert(vctx, 'users', { name: data.admin_name, email: data.admin_email, password_hash: checkNewPassword(data.admin_password), portal: 'staff', role_id: adminRole, status: 'active' });
     },
-    // The contact person is the owner: renaming them renames the owner's login that still carries the old name.
+    // The contact person is the owner: their name and the owner's login name are kept the same. Saving the organisation
+    // renames the owner's login (with several owner logins, only the one still carrying the old contact name).
     updated(ctx, vendor, prev) {
-      if (!vendor.contact_name || vendor.contact_name === prev.contact_name) return;
-      db.run("UPDATE users SET name=? WHERE vendor_id=? AND name=? AND portal='staff' AND role_id IN (SELECT id FROM roles WHERE vendor_id=? AND system=1)", vendor.contact_name, vendor.id, prev.contact_name, vendor.id);
+      const name = vendor.contact_name?.trim(); if (!name) return;
+      const owners = ownerLogins(vendor.id); const rename = owners.length === 1 ? owners : owners.filter((o) => o.name === prev.contact_name);
+      for (const o of rename) if (o.name !== name) db.run('UPDATE users SET name=? WHERE id=?', name, o.id);
     },
   },
 });
 
+/**
+ * Setup that belongs only to a facility and goes with it when it is deleted, children before parents.
+ * Everything else facility-scoped (residents, money, gate records and so on) is history, and keeps a facility from being deleted.
+ */
+const FACILITY_SETUP = ['beds', 'rooms', 'floors', 'blocks', 'fee_revisions', 'fee_plans', 'menus', 'fine_types', 'laundry_rates', 'laundry_plans', 'sla_rules',
+  'emergency_contacts', 'response_checklists', 'amenities', 'guest_rooms', 'devices', 'stock_items', 'report_schedules', 'cameras'];
+const listOf = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]);
+function removeFacility(ctx, fac) {
+  const kept = []; const first = ['residents', 'allotments', 'invoices', 'payments'];
+  const order = [...first.map((n) => resources[n]), ...Object.values(resources).filter((d) => !first.includes(d.name))];
+  for (const d of order) {
+    if (d.scope !== 'facility' || FACILITY_SETUP.includes(d.name)) continue;
+    const n = Number(db.val(`SELECT COUNT(*) FROM ${d.table} WHERE facility_id=?`, fac.id));
+    if (n) kept.push(`${n} ${(n === 1 ? d.title : d.plural).toLowerCase()}`);
+  }
+  const ledger = Number(db.val('SELECT COUNT(*) FROM ledger WHERE facility_id=?', fac.id));
+  if (ledger) kept.push(`${ledger} account ${ledger === 1 ? 'entry' : 'entries'}`);
+  if (kept.length) throw conflict(`${fac.name} still has ${listOf(kept.length > 4 ? [...kept.slice(0, 4), 'other records'] : kept)}. Deactivate it instead, so this history is kept.`);
+  for (const t of FACILITY_SETUP) db.run(`DELETE FROM ${resources[t].table} WHERE facility_id=?`, fac.id);
+  db.run('DELETE FROM settings WHERE facility_id=?', fac.id);
+  db.run('DELETE FROM notification_rules WHERE facility_id=?', fac.id);
+  for (const u of db.all("SELECT id, facility_ids FROM users WHERE vendor_id=? AND facility_ids LIKE ?", ctx.vendorId, `%${fac.id}%`)) {
+    let ids; try { ids = JSON.parse(u.facility_ids || '[]'); } catch { continue; }
+    if (ids.includes(fac.id)) db.run('UPDATE users SET facility_ids=? WHERE id=?', JSON.stringify(ids.filter((x) => x !== fac.id)), u.id);
+  }
+  ctx.facilityIds = ctx.facilityIds.filter((x) => x !== fac.id);
+}
+
+/**
+ * Staff who can work in a facility (the last step after creating one). Owners see every facility, so they are not listed.
+ * `fixed` says why a box cannot be changed: a manager can only move staff below their own role, and staff need at least one facility.
+ */
+export function facilityStaff(ctx, facilityId) {
+  const rows = db.all(`SELECT u.id, u.name, u.email, u.phone, u.facility_ids, u.block_ids, u.floor_ids, r.name role, r.level
+    FROM users u JOIN roles r ON r.id=u.role_id WHERE u.vendor_id=? AND u.portal='staff' AND u.status='active' AND COALESCE(r.system, 0)=0 ORDER BY r.level DESC, r.name, u.name`, ctx.vendorId);
+  const names = Object.fromEntries(db.all('SELECT id, name FROM facilities WHERE vendor_id=?', ctx.vendorId).map((x) => [x.id, x.name]));
+  return rows.map((u) => {
+    const ids = parseIds(u.facility_ids); const here = ids.includes(facilityId);
+    const fixed = !ctx.owner && (u.level ?? 0) >= ctx.level ? 'Same or higher role than yours' : here && ids.length === 1 ? 'Works only here' : null;
+    return { id: u.id, name: u.name, role: u.role, contact: u.email ?? u.phone, here, fixed, elsewhere: ids.filter((x) => x !== facilityId).map((x) => names[x]).filter(Boolean),
+      limited: parseIds(u.block_ids).length > 0 || parseIds(u.floor_ids).length > 0 };
+  });
+}
+const parseIds = (v) => { try { const x = typeof v === 'string' ? JSON.parse(v || '[]') : v ?? []; return Array.isArray(x) ? x.map(Number) : []; } catch { return []; } };
+/** Gives exactly the chosen staff this facility, leaving their other facilities as they are. */
+export function setFacilityStaff(ctx, facilityId, userIds) {
+  if (!Array.isArray(userIds) || userIds.some((x) => !Number.isInteger(Number(x)))) throw bad('Choose staff from the list');
+  const want = new Set(userIds.map(Number)); let added = 0; let removed = 0;
+  const list = facilityStaff(ctx, facilityId); const known = new Set(list.map((u) => u.id));
+  if ([...want].some((x) => !known.has(x))) throw bad('Choose staff from the list');
+  for (const u of list) {
+    if (want.has(u.id) === u.here || u.fixed) continue;
+    const ids = parseIds(db.val('SELECT facility_ids FROM users WHERE id=?', u.id));
+    change(ctx, 'users', u.id, { facility_ids: u.here ? ids.filter((x) => x !== facilityId) : [...ids, facilityId] }, u.here ? 'removed from facility' : 'added to facility');
+    if (u.here) removed++; else added++;
+  }
+  const now = facilityStaff(ctx, facilityId).filter((u) => u.here).length;
+  return { added, removed, staff: now, message: added || removed ? `${now} staff ${now === 1 ? 'works' : 'work'} here now` : 'No change to staff' };
+}
+
 resource('facilities', {
   title: 'Facility', plural: 'Facilities', scope: 'vendor', module: 'facilities', label: 't.name', search: ['code', 'city'], sort: 't.name', optionsWhere: "t.status='active'",
   unique: ['vendor_id, code', 'vendor_id, invoice_prefix'], duplicate: 'Another facility already uses this code or invoice prefix',
+  deleteNote: 'Its blocks, floors, rooms, beds and settings are deleted with it. This cannot be undone. A facility with residents, payments or other history cannot be deleted.',
   portal: { resident: { options: true }, parent: { options: true } },
   fields: {
     name: f.text('Facility name', { required: true, list: true }), code: f.text('Short code', { required: true, max: 10, pattern: '^[A-Za-z0-9-]+$', patternHint: 'can use letters, numbers and hyphens', list: true }),
@@ -93,6 +171,7 @@ resource('facilities', {
         ctx.facilityIds = [...ctx.facilityIds];
       } else if (data.status === 'inactive' && prev.status === 'active' && db.val("SELECT COUNT(*) FROM allotments WHERE facility_id=? AND status='active'", prev.id)) throw conflict('Residents still live here. Move or check them out first.');
     },
+    remove: removeFacility,
     created(ctx, row) { ctx.facilityIds.push(row.id); for (const [code, name, amount] of DEFAULT_FINES) insert(ctx, 'fine_types', { facility_id: row.id, code, name, amount, status: 'active' }); },
   },
   actions: {
@@ -166,7 +245,7 @@ resource('beds', {
 resource('roles', {
   title: 'Role', plural: 'Roles', scope: 'vendor', module: 'users', label: 't.name', sort: 't.level DESC, t.name', unique: ['vendor_id, name'], duplicate: 'A role with this name already exists',
   fields: {
-    name: f.text('Role name', { required: true, max: 60, list: true }), level: f.number('Seniority (0 staff, 1 warden, 2 manager)', { required: true, min: 0, max: 2, integer: true, default: 0, list: true }),
+    name: f.text('Role name', { required: true, max: 60, list: true }), level: f.number('Seniority (0 staff, 1 warden, 2 manager)', { required: true, min: 0, max: 2, serverMax: 3, integer: true, default: 0, list: true }), // 3: the built-in Owner role
     approval_limit: f.money('Approval limit per item (blank = unlimited)', { list: true, help: 'For waivers, refunds, credit notes and concessions' }),
     assigned_only: f.bool('Sees only tasks assigned to them'), home: f.select('Start screen', [{ value: 'dashboard', label: 'Dashboard' }, { value: 'gate', label: 'Gate console' }], { default: 'dashboard' }),
     permissions: f.json('Permissions', { required: true }), system: f.number('System role', { form: false }),
@@ -190,12 +269,12 @@ resource('users', {
   staffWhere: (ctx) => (ctx.owner ? ["t.portal='staff'"] : ["t.portal='staff' AND json_ids(t.facility_ids) && json_ids(?)", JSON.stringify(ctx.facilityIds)]),
   optionsWhere: "t.status='active'", duplicate: 'This email already has an account',
   fields: {
-    name: f.text('Full name', { required: true, list: true }), email: f.email('Login email', { required: true, list: true }), phone: f.phone('Mobile', { required: true, list: true }), photo: f.file('Profile photo', { accept: 'image/*' }),
-    role_id: f.ref('Role', 'roles', { required: true, list: true, filter: true }), facility_ids: f.refs('Facilities', 'facilities', { list: true, help: 'Owners always see every facility' }),
+    name: f.text('Full name', { required: true, list: true }), email: f.email('Login email', { required: true, serverOptional: true, list: true }), phone: f.phone('Mobile', { required: true, serverOptional: true, list: true }), photo: f.file('Profile photo', { accept: 'image/*' }),
+    role_id: f.ref('Role', 'roles', { required: true, serverOptional: true, list: true, filter: true }), facility_ids: f.refs('Facilities', 'facilities', { list: true, help: 'Owners always see every facility' }),
     block_ids: f.refs('Limit to blocks (optional)', 'blocks'), floor_ids: f.refs('Limit to floors (optional)', 'floors'), status: ACTIVE,
     password: f.password('Password', { virtual: true, secret: true, help: 'Required for new users. Leave blank to keep the current password.' }),
     password_hash: f.text('', { secret: true, form: false }), totp_secret: f.text('', { secret: true, form: false }), totp_on: f.bool('Two-factor on', { form: false, list: true }),
-    portal: f.text('', { form: false, secret: true }), resident_id: f.ref('Resident', 'residents', { form: false, secret: true, foreign: true }), last_login: f.datetime('Last sign-in', { form: false, list: true }), consent_at: f.datetime('Privacy consent', { form: false }),
+    portal: f.text('', { form: false, secret: true }), platform_role: f.text('', { form: false, secret: true }), resident_id: f.ref('Resident', 'residents', { form: false, secret: true, foreign: true }), last_login: f.datetime('Last sign-in', { form: false, list: true }), consent_at: f.datetime('Privacy consent', { form: false }),
   },
   hooks: {
     before(ctx, data, prev) {

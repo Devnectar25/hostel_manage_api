@@ -1,7 +1,8 @@
 // Resident lifecycle: enquiry → booking → check-in → stay → notice → check-out → settlement. Also fee plans and recurring billing.
 import { f } from '../../../shared/fields.js';
 import { resource } from '../core/registry.js';
-import { db } from '../core/db.js';
+import { db, tx } from '../core/db.js';
+import { withErasure } from '../core/guards.js';
 import { change, insert, load, transition } from '../core/engine.js';
 import { IN, activity } from '../core/context.js';
 import { checkOtp, endUserSessions, issueOtp } from '../core/auth.js';

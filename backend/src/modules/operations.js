@@ -222,9 +222,9 @@ resource('leaves', {
     },
     mark_out: {
       label: 'Mark out at gate', when: (r) => r.status === 'approved',
+      // Shown only within the pass's time: from 2 hours before it starts until it ends.
+      blocked: (r) => (nowIso() < addMinutes(r.from_at, -120) ? `Can go out from ${fmtDateTime(addMinutes(r.from_at, -120))}` : nowIso() > r.to_at ? 'This pass has expired' : null),
       run(ctx, r) {
-        if (nowIso() < addMinutes(r.from_at, -120)) throw conflict(`This pass starts at ${fmtDateTime(r.from_at)}`);
-        if (nowIso() > r.to_at) throw conflict('This pass has expired');
         leaveStarted(ctx, r, 'pass'); return { message: 'Marked out' };
       },
     },
